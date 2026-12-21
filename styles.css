@@ -26,6 +26,7 @@
 }
 #hiraexport-widget .he-actions button:hover { background: #383e50; }
 #hiraexport-widget .he-actions .he-download { grid-column: 1 / -1; background: #465fff; font-weight: 700; }
-#hiraexport-widget .he-original { display: inline-block; margin-top: 14px; color: #a9b6ff; }
+#hiraexport-widget .he-original, #hiraexport-widget .he-settings { display: inline-block; margin-top: 12px; color: #a9b6ff; }
+#hiraexport-widget .he-settings { margin-right: 10px; }
 #hiraexport-widget .he-note, #hiraexport-widget .he-status { margin: 12px 0 0; color: #aeb2c0; font-size: 12px; }
 #hiraexport-widget .he-status { color: #cbd2ff; }

@@ -4,6 +4,7 @@
   "version": "0.2.0",
   "description": "Classic clothing template helper for Roblox catalog items.",
   "action": { "default_popup": "popup.html" },
+  "options_page": "options.html",
   "permissions": ["downloads", "storage"],
   "host_permissions": [
     "https://thumbnails.roblox.com/*",

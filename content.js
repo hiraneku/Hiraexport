@@ -19,6 +19,7 @@
         <button class="he-copy" type="button">Copy ID</button>
         <button class="he-preview" type="button">Preview</button>
       </div>
+      <a class="he-settings" target="_blank" rel="noopener noreferrer">Set API key ↗</a>
       <a class="he-original" target="_blank" rel="noopener noreferrer">Open on Roblox ↗</a>
       <p class="he-note">Downloads the linked clothing texture. Only use designs you own or have permission to use.</p>
       <p class="he-status" role="status" aria-live="polite"></p>
@@ -29,6 +30,7 @@
   const status = root.querySelector('.he-status');
   root.querySelector('.he-id code').textContent = assetId;
   root.querySelector('.he-original').href = catalogUrl;
+  root.querySelector('.he-settings').href = chrome.runtime.getURL('options.html');
   const show = open => {
     panel.hidden = !open;
     toggle.setAttribute('aria-expanded', String(open));
