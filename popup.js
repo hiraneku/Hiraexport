@@ -17,7 +17,7 @@ document.querySelector('#saveKey').addEventListener('click', () => {
 
 document.querySelector('#clearKey').addEventListener('click', () => {
   chrome.runtime.sendMessage({ type: 'HIRAEXPORT_CLEAR_OPEN_CLOUD_KEY' }, () => {
-    status.textContent = 'Key sesi dihapus.';
+    status.textContent = 'API key dihapus dari browser.';
   });
 });
 
