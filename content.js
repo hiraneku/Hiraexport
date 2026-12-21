@@ -53,17 +53,19 @@
     if (apiKey.length < 16) { keyStatus.textContent = 'Masukkan API key yang valid.'; return; }
     chrome.runtime.sendMessage({ type: 'HIRAEXPORT_SAVE_OPEN_CLOUD_KEY', apiKey }, result => {
       const error = chrome.runtime.lastError;
-      keyInput.value = '';
       keyStatus.textContent = error || !result?.ok
-        ? result?.error || 'Gagal menyimpan key sesi.'
-        : 'Key aktif sementara untuk sesi ini.';
+        ? result?.error || 'Gagal menyimpan API key.'
+        : 'API key tersimpan di browser ini. Tekan Download template untuk mencoba.';
     });
   });
   shadow.querySelector('.he-clear-key').addEventListener('click', () => {
     chrome.runtime.sendMessage({ type: 'HIRAEXPORT_CLEAR_OPEN_CLOUD_KEY' }, () => {
       keyInput.value = '';
-      keyStatus.textContent = 'Key sesi dihapus.';
+      keyStatus.textContent = 'API key dihapus dari penyimpanan browser.';
     });
+  });
+  chrome.runtime.sendMessage({ type: 'HIRAEXPORT_GET_KEY_STATUS' }, result => {
+    if (!chrome.runtime.lastError && result?.configured) keyStatus.textContent = 'API key tersimpan di browser ini.';
   });
   shadow.querySelector('.he-download').addEventListener('click', async () => {
     status.textContent = 'Mengambil aset melalui Roblox Open Cloud…';

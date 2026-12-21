@@ -52,11 +52,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: false, error: 'API key tampak tidak valid.' });
       return;
     }
-    chrome.storage.session.set({ [KEY_NAME]: key }).then(() => sendResponse({ ok: true }));
+    chrome.storage.local.set({ [KEY_NAME]: key }).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false, error: 'Gagal menyimpan API key ke penyimpanan ekstensi.' }));
     return true;
   }
   if (message?.type === 'HIRAEXPORT_CLEAR_OPEN_CLOUD_KEY') {
-    chrome.storage.session.remove(KEY_NAME).then(() => sendResponse({ ok: true }));
+    chrome.storage.local.remove(KEY_NAME).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false, error: 'Gagal menghapus API key.' }));
+    return true;
+  }
+  if (message?.type === 'HIRAEXPORT_GET_KEY_STATUS') {
+    chrome.storage.local.get(KEY_NAME).then(stored => sendResponse({ ok: true, configured: Boolean(stored[KEY_NAME]) }))
+      .catch(() => sendResponse({ ok: false, configured: false }));
     return true;
   }
   if (message?.type !== 'HIRAEXPORT_DOWNLOAD_TEMPLATE') return;
@@ -65,9 +70,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sendResponse({ ok: false, error: 'ID aset tidak valid.' });
     return;
   }
-  chrome.storage.session.get(KEY_NAME).then(async stored => {
+  chrome.storage.local.get(KEY_NAME).then(async stored => {
     const apiKey = stored[KEY_NAME];
-    if (!apiKey) throw new Error('Simpan API key Open Cloud Roblox di popup ekstensi untuk sesi ini terlebih dahulu.');
+    if (!apiKey) throw new Error('Simpan API key Open Cloud Roblox melalui panel Hiraexport terlebih dahulu.');
     return downloadClassicTemplate(itemId, apiKey);
   }).then(({ url, filename }) => new Promise((resolve, reject) => {
     chrome.downloads.download({ url, filename, saveAs: true, conflictAction: 'uniquify' }, downloadId => {

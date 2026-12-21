@@ -9,10 +9,9 @@ document.querySelector('#saveKey').addEventListener('click', () => {
   }
   chrome.runtime.sendMessage({ type: 'HIRAEXPORT_SAVE_OPEN_CLOUD_KEY', apiKey }, result => {
     const error = chrome.runtime.lastError;
-    keyInput.value = '';
     status.textContent = error || !result?.ok
-      ? result?.error || 'Gagal menyimpan key untuk sesi ini.'
-      : 'Key aktif sementara sampai browser ditutup atau ekstensi dimuat ulang.';
+      ? result?.error || 'Gagal menyimpan API key.'
+      : 'API key tersimpan di browser ini sampai dihapus.';
   });
 });
 

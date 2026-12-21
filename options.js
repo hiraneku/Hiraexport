@@ -5,10 +5,9 @@ document.querySelector('#save').addEventListener('click', () => {
   if (apiKey.length < 16) { status.textContent = 'Masukkan API key yang valid.'; return; }
   chrome.runtime.sendMessage({ type: 'HIRAEXPORT_SAVE_OPEN_CLOUD_KEY', apiKey }, result => {
     const error = chrome.runtime.lastError;
-    input.value = '';
     status.textContent = error || !result?.ok
-      ? result?.error || 'Gagal menyimpan key sesi.'
-      : 'Berhasil. Key aktif sementara sampai browser ditutup atau ekstensi dimuat ulang.';
+      ? result?.error || 'Gagal menyimpan API key.'
+      : 'API key tersimpan di browser ini sampai dihapus.';
   });
 });
 document.querySelector('#clear').addEventListener('click', () => {

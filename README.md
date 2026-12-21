@@ -4,7 +4,7 @@ A Chrome/Edge Manifest V3 extension prototype. On a Roblox catalog page it detec
 
 ## Important limitations
 
-The extension resolves the item and linked classic clothing texture through Roblox's Open Cloud Asset Delivery API, then downloads from Roblox's signed CDN location. Roblox requires an Open Cloud API key for Asset Delivery. Create one with the `legacy-asset:manage` scope. Enter it in the extension popup; it is held in `chrome.storage.session` (cleared when the browser session ends or the extension reloads) and sent only to `apis.roblox.com`. It is not written into the extension ZIP or sent to a Hiraexport-operated server. Never paste the key in chat or commit it. The extension does not use a third-party proxy or upload anything to Roblox. Only retrieve assets you own or are authorized to use. Hiraexport is independent and is not affiliated with Roblox Corporation.
+The extension resolves the item and linked classic clothing texture through Roblox's Open Cloud Asset Delivery API, then downloads from Roblox's signed CDN location. Roblox requires an Open Cloud API key for Asset Delivery. Create one with the `legacy-asset:manage` scope. Enter it in the in-page panel or extension popup; it is stored locally in `chrome.storage.local` until you clear it, and sent only to `apis.roblox.com`. It is not written into the extension ZIP, synced, or sent to a Hiraexport-operated server. Never paste the key in chat or commit it. The extension does not use a third-party proxy or upload anything to Roblox. Only retrieve assets you own or are authorized to use. Hiraexport is independent and is not affiliated with Roblox Corporation.
 
 ## Load locally
 
