@@ -9,7 +9,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // Download via Roblox's own URL; Chrome handles any browser-managed Roblox
   // session. Hiraexport never reads or stores cookie values.
   chrome.downloads.download({
-    url: `https://assetdelivery.roblox.com/v1/asset/?id=${textureId}`,
+    url: `https://assetdelivery.roblox.com/v1/asset?id=${textureId}`,
     filename: `Hiraexport/${itemId}.png`,
     saveAs: true,
     conflictAction: 'uniquify'
