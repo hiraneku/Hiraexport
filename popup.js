@@ -8,15 +8,7 @@ button.addEventListener('click', () => {
     status.textContent = 'Masukkan ID angka yang valid.';
     return;
   }
-  button.disabled = true;
-  status.textContent = 'Memulai unduhan dari Roblox Asset Delivery…';
-  chrome.runtime.sendMessage({ type: 'HIRAEXPORT_DOWNLOAD_ASSET', assetId }, result => {
-    button.disabled = false;
-    const error = chrome.runtime.lastError;
-    if (error || !result?.ok) {
-      status.textContent = result?.error || 'Tidak dapat memulai unduhan.';
-      return;
-    }
-    status.textContent = 'Unduhan dimulai. Periksa dialog unduhan browser.';
+  chrome.tabs.create({ url: `https://www.roblox.com/catalog/${assetId}/` }, () => {
+    status.textContent = 'Halaman item dibuka. Klik tombol Hiraexport di halaman untuk mengambil template.';
   });
 });
