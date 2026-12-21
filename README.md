@@ -4,7 +4,7 @@ A Chrome/Edge Manifest V3 extension prototype. On a Roblox catalog page it detec
 
 ## Important limitations
 
-Asset Delivery is Roblox's own delivery endpoint. Depending on the item, it may return an image, a different asset format, or an access/availability error; this prototype does not inspect package formats or promise every catalog ID yields an editable classic template. It does not bypass access controls, use a proxy, or upload anything to Roblox. Only retrieve assets you own or are authorized to access/use. The catalog thumbnail is only a rendered preview. The local editor merely reformats an image you provide; it does not map clothing photos into UV regions. Hiraexport is independent and is not affiliated with Roblox Corporation.
+Asset Delivery is Roblox's own delivery endpoint. Hiraexport now checks that the response is actually a valid PNG/JPG before starting a download, to avoid saving an error response as a broken `.png`. If the item ID resolves to XML, a non-image, or an access/availability error, the download is stopped and the popup explains why. This still does not resolve a catalog clothing ID to its underlying texture ID in every case, and cannot promise every catalog item yields an editable classic template. It does not bypass access controls, use a proxy, or upload anything to Roblox. Only retrieve assets you own or are authorized to access/use. The catalog thumbnail is only a rendered preview. The local editor merely reformats an image you provide; it does not map clothing photos into UV regions. Hiraexport is independent and is not affiliated with Roblox Corporation.
 
 ## Load locally
 

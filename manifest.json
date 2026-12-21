@@ -5,7 +5,7 @@
   "description": "Local classic shirt texture editor and public preview helper for Roblox catalog items.",
   "action": { "default_popup": "popup.html" },
   "permissions": ["downloads"],
-  "host_permissions": ["https://thumbnails.roblox.com/*", "https://assetdelivery.roblox.com/*"],
+  "host_permissions": ["https://thumbnails.roblox.com/*", "https://assetdelivery.roblox.com/*", "https://*.rbxcdn.com/*"],
   "background": { "service_worker": "background.js" },
   "content_scripts": [
     {
