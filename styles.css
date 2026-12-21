@@ -1,0 +1,31 @@
+#hiraexport-widget, #hiraexport-widget * { box-sizing: border-box; }
+#hiraexport-widget {
+  position: fixed; z-index: 2147483646; right: 20px; bottom: 24px;
+  color: #f5f6fa; font: 14px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+#hiraexport-widget .he-toggle {
+  display: block; margin-left: auto; padding: 11px 16px; border: 0; border-radius: 999px;
+  color: #fff; background: #465fff; font: inherit; font-weight: 700; cursor: pointer;
+  box-shadow: 0 6px 24px #0005;
+}
+#hiraexport-widget .he-toggle:hover { background: #3449d7; }
+#hiraexport-widget .he-panel {
+  width: min(320px, calc(100vw - 32px)); margin-bottom: 10px; padding: 18px;
+  border: 1px solid #ffffff20; border-radius: 16px; background: #171923;
+  box-shadow: 0 12px 40px #0008;
+}
+#hiraexport-widget .he-panel[hidden] { display: none; }
+#hiraexport-widget .he-heading { display: flex; justify-content: space-between; align-items: center; font-size: 16px; }
+#hiraexport-widget .he-close { border: 0; color: #c7cad4; background: transparent; font-size: 24px; cursor: pointer; }
+#hiraexport-widget .he-id { color: #c7cad4; }
+#hiraexport-widget code { color: #fff; }
+#hiraexport-widget .he-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+#hiraexport-widget .he-actions button {
+  min-height: 38px; font-size: 12px; border: 1px solid #ffffff24; border-radius: 9px;
+  color: white; background: #292d3b; font: inherit; cursor: pointer;
+}
+#hiraexport-widget .he-actions button:hover { background: #383e50; }
+#hiraexport-widget .he-actions .he-download { grid-column: 1 / -1; background: #465fff; font-weight: 700; }
+#hiraexport-widget .he-original { display: inline-block; margin-top: 14px; color: #a9b6ff; }
+#hiraexport-widget .he-note, #hiraexport-widget .he-status { margin: 12px 0 0; color: #aeb2c0; font-size: 12px; }
+#hiraexport-widget .he-status { color: #cbd2ff; }

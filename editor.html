@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Hiraexport — Classic Shirt Editor</title>
+  <link rel="stylesheet" href="editor.css">
+</head>
+<body>
+  <main>
+    <header><div class="eyebrow">HIRAEXPORT STUDIO</div><h1>Classic Shirt Exporter</h1><p>Siapkan file tekstur classic shirt milikmu untuk dipakai di Roblox.</p></header>
+    <section class="notice"><strong>Catatan hak penggunaan</strong><p>Gunakan hanya tekstur yang kamu buat atau punya izin untuk gunakan. Editor ini bekerja pada file yang kamu pilih sendiri—tidak mengambil tekstur pakaian dari ID katalog atau mengunggah ke akun Roblox.</p></section>
+    <section class="workbench">
+      <div class="controls">
+        <label class="upload" for="source">Pilih tekstur gambar <span>PNG, JPG, atau WEBP</span></label>
+        <input id="source" type="file" accept="image/png,image/jpeg,image/webp">
+        <label for="fit">Penyesuaian ukuran</label>
+        <select id="fit"><option value="contain">Muat utuh (tambah ruang transparan)</option><option value="cover">Isi kanvas (potong bila perlu)</option><option value="stretch">Regangkan ke kanvas</option></select>
+        <label class="check"><input id="guide" type="checkbox"> Tampilkan panduan template</label>
+        <button id="download" disabled>Unduh PNG 585 × 559</button>
+        <p class="hint">Pilih file tekstur yang sudah tersusun sesuai layout classic shirt. Editor mengubah ukuran kanvas, bukan memetakan foto pakaian biasa menjadi UV texture.</p>
+        <details><summary>Lihat diagram classic shirt</summary><img class="guide-img" src="assets/classic-shirt-guide.png" alt="Diagram panduan layout classic shirt Roblox"></details>
+      </div>
+      <div class="preview-wrap"><div class="preview-title"><b>Pratinjau kanvas</b><span id="dimensions">585 × 559</span></div><div class="checker"><canvas id="canvas" width="585" height="559"></canvas><div id="empty">Pilih gambar untuk melihat pratinjau</div></div><p id="status" role="status">Gambar diproses lokal di browser.</p></div>
+    </section>
+    <footer>Hiraexport independen dan tidak berafiliasi dengan Roblox Corporation.</footer>
+  </main>
+  <script src="editor.js"></script>
+</body>
+</html>

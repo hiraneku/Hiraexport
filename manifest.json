@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Hiraexport — Clothing Helper",
+  "version": "0.1.0",
+  "description": "Local classic shirt texture editor and public preview helper for Roblox catalog items.",
+  "action": { "default_popup": "popup.html" },
+  "permissions": ["downloads"],
+  "host_permissions": ["https://thumbnails.roblox.com/*", "https://assetdelivery.roblox.com/*"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    {
+      "matches": ["https://www.roblox.com/catalog/*", "https://roblox.com/catalog/*"],
+      "js": ["content.js"],
+      "css": ["styles.css"],
+      "run_at": "document_idle"
+    }
+  ]
+}
