@@ -2,10 +2,12 @@ const MIME_EXTENSIONS = { 'image/png': 'png', 'image/jpeg': 'jpg' };
 const ASSET_URL = id => `https://assetdelivery.roblox.com/v1/asset/?id=${id}`;
 
 async function getResponse(url) {
-  const response = await fetch(url, { method: 'GET', credentials: 'omit', redirect: 'follow' });
+  // Let the browser attach its existing Roblox sign-in session to Roblox's
+  // own endpoint. Hiraexport never reads, stores, or forwards cookie values.
+  const response = await fetch(url, { method: 'GET', credentials: 'include', redirect: 'follow' });
   if (!response.ok) {
     const reason = response.status === 401 || response.status === 403
-      ? 'Roblox menolak akses ke aset ini.'
+      ? 'Roblox menolak akses ke aset ini. Pastikan kamu sudah masuk ke Roblox dan item ini bisa diakses akunmu.'
       : `Roblox gagal mengirim aset (HTTP ${response.status}).`;
     throw new Error(reason);
   }
