@@ -25,7 +25,7 @@
         <summary>Set API key</summary>
         <p>Gunakan Roblox Open Cloud key dengan izin <code>legacy-asset:manage</code>.</p>
         <input class="he-key-input" type="password" autocomplete="off" placeholder="Tempel API key di sini" aria-label="Roblox Open Cloud API key">
-        <div class="he-key-actions"><button class="he-save-key" type="button">Gunakan sesi ini</button><button class="he-clear-key" type="button">Hapus key</button></div>
+        <div class="he-key-actions"><button class="he-save-key" type="button">Simpan API key</button><button class="he-clear-key" type="button">Hapus key</button></div>
         <p class="he-key-status" role="status" aria-live="polite"></p>
       </details>
       <a class="he-original" target="_blank" rel="noopener noreferrer">Open on Roblox ↗</a>
