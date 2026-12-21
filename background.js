@@ -11,7 +11,11 @@ async function resolveAsset(assetId, apiKey) {
       const body = await response.json();
       detail = body.errors?.[0]?.message || body.message || '';
     } catch { /* response wasn't JSON */ }
-    throw new Error(detail || `Roblox Open Cloud menolak aset (HTTP ${response.status}).`);
+    const cause = detail ? `: ${detail}` : '';
+    if (response.status === 401) throw new Error(`Roblox Open Cloud menolak autentikasi (HTTP 401)${cause}. Periksa status key, batasan IP, dan apakah key yang dipakai adalah key akun personal.`);
+    if (response.status === 403) throw new Error(`Roblox Open Cloud menolak izin (HTTP 403)${cause}. Pastikan scope legacy-asset:manage aktif dan key punya akses ke aset ini.`);
+    if (response.status === 404) throw new Error(`Roblox tidak menemukan aset (HTTP 404)${cause}. Ini biasanya ID aset/rute tidak cocok, bukan bukti bahwa API key salah.`);
+    throw new Error(`Roblox Open Cloud menolak aset (HTTP ${response.status})${cause}.`);
   }
   const payload = await response.json();
   if (typeof payload.location !== 'string') throw new Error('Roblox tidak memberikan URL aset.');
@@ -52,7 +56,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ ok: false, error: 'API key tampak tidak valid.' });
       return;
     }
-    chrome.storage.local.set({ [KEY_NAME]: key }).then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false, error: 'Gagal menyimpan API key ke penyimpanan ekstensi.' }));
+    // Verify credentials and scope against Roblox's documented public sample asset,
+    // independent of the current clothing item's access/availability.
+    resolveAsset('1818', key)
+      .then(() => chrome.storage.local.set({ [KEY_NAME]: key }))
+      .then(() => sendResponse({ ok: true }))
+      .catch(error => sendResponse({ ok: false, error: error?.message || 'Gagal memverifikasi atau menyimpan API key.' }));
     return true;
   }
   if (message?.type === 'HIRAEXPORT_CLEAR_OPEN_CLOUD_KEY') {

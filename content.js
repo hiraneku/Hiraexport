@@ -51,11 +51,11 @@
   shadow.querySelector('.he-save-key').addEventListener('click', () => {
     const apiKey = keyInput.value.trim();
     if (apiKey.length < 16) { keyStatus.textContent = 'Masukkan API key yang valid.'; return; }
-    chrome.runtime.sendMessage({ type: 'HIRAEXPORT_SAVE_OPEN_CLOUD_KEY', apiKey }, result => {
+    chrome.runtime.sendMessage({ type: 'HIRAEXPORT_SAVE_OPEN_CLOUD_KEY', apiKey, assetId }, result => {
       const error = chrome.runtime.lastError;
       keyStatus.textContent = error || !result?.ok
         ? result?.error || 'Gagal menyimpan API key.'
-        : 'API key tersimpan di browser ini. Tekan Download template untuk mencoba.';
+        : 'API key diterima untuk item ini dan tersimpan di browser.';
     });
   });
   shadow.querySelector('.he-clear-key').addEventListener('click', () => {
