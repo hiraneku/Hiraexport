@@ -16,8 +16,13 @@
     {
       "matches": ["https://www.roblox.com/catalog/*", "https://roblox.com/catalog/*"],
       "js": ["content.js"],
-      "css": ["styles.css"],
       "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["styles.css"],
+      "matches": ["https://www.roblox.com/*", "https://roblox.com/*"]
     }
   ]
 }
