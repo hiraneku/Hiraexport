@@ -7,7 +7,7 @@ window.addEventListener('message', async event => {
   if (!/^\d{1,20}$/.test(assetId) || Number(assetId) <= 0) return;
   let result;
   try {
-    const response = await fetch(`/asset/?id=${encodeURIComponent(assetId)}`, {
+    const response = await fetch(`https://assetdelivery.roblox.com/v1/asset/?id=${encodeURIComponent(assetId)}`, {
       credentials: 'include',
       redirect: 'follow'
     });

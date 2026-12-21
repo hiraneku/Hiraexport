@@ -4,7 +4,7 @@ A Chrome/Edge Manifest V3 extension prototype. On a Roblox catalog page it detec
 
 ## Important limitations
 
-For classic clothing, the catalog item's Roblox XML can include a `ShirtTemplate`, `PantsTemplate`, or `Graphic` URL. The page helper reads that XML through a same-origin request in the Roblox page context, extracts the linked texture ID, then asks Chrome's download manager to request the image from Roblox. It does not read or store cookie values, and it does not send session data to a Hiraexport server. Roblox may still deny access or change this legacy endpoint; this prototype has not yet been verified against every catalog item. It does not use a third-party proxy or upload anything to Roblox. Only retrieve assets you own or are authorized to use. Hiraexport is independent and is not affiliated with Roblox Corporation.
+For classic clothing, the catalog item's Roblox XML can include a `ShirtTemplate`, `PantsTemplate`, or `Graphic` URL. The page helper reads that XML from Roblox Asset Delivery in the Roblox page context (so the browser can use its Roblox session), extracts the linked texture ID, then asks Chrome's download manager to request the image from Asset Delivery. It does not read or store cookie values, and it does not send session data to a Hiraexport server. Roblox may still deny access or change this legacy endpoint; this prototype has not yet been verified against every catalog item. It does not use a third-party proxy or upload anything to Roblox. Only retrieve assets you own or are authorized to use. Hiraexport is independent and is not affiliated with Roblox Corporation.
 
 ## Load locally
 

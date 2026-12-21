@@ -5,7 +5,7 @@
   "description": "Classic clothing template helper and public preview for Roblox catalog items.",
   "action": { "default_popup": "popup.html" },
   "permissions": ["downloads"],
-  "host_permissions": ["https://thumbnails.roblox.com/*", "https://www.roblox.com/*"],
+  "host_permissions": ["https://thumbnails.roblox.com/*", "https://www.roblox.com/*", "https://assetdelivery.roblox.com/*"],
   "background": { "service_worker": "background.js" },
   "content_scripts": [
     {
