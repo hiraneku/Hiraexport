@@ -1,15 +1,16 @@
 # Hiraexport
 
-A Chrome/Edge Manifest V3 extension prototype. On a Roblox catalog page it detects the catalog ID and offers a template download, ID copy, and public preview. The popup can open a catalog item by ID. An optional local editor can fit an image you own to a 585 × 559 PNG canvas.
+A Chrome/Edge Manifest V3 extension prototype. On a Roblox catalog page it detects the item ID and offers a template download, ID copy, and public preview. It uses Roblox Open Cloud Asset Delivery with an API key supplied locally by the user. An optional local editor can fit an image you own to a 585 × 559 PNG canvas.
 
 ## Important limitations
 
-For classic clothing, the catalog item's Roblox XML can include a `ShirtTemplate`, `PantsTemplate`, or `Graphic` URL. The page helper reads that XML from Roblox Asset Delivery in the Roblox page context (so the browser can use its Roblox session), extracts the linked texture ID, then asks Chrome's download manager to request the image from Asset Delivery. It does not read or store cookie values, and it does not send session data to a Hiraexport server. Roblox may still deny access or change this legacy endpoint; this prototype has not yet been verified against every catalog item. It does not use a third-party proxy or upload anything to Roblox. Only retrieve assets you own or are authorized to use. Hiraexport is independent and is not affiliated with Roblox Corporation.
+The extension resolves the item and linked classic clothing texture through Roblox's Open Cloud Asset Delivery API, then downloads from Roblox's signed CDN location. Roblox requires an Open Cloud API key for Asset Delivery. Create one with the `legacy-asset:manage` scope. Enter it in the extension popup; it is held in `chrome.storage.session` (cleared when the browser session ends or the extension reloads) and sent only to `apis.roblox.com`. It is not written into the extension ZIP or sent to a Hiraexport-operated server. Never paste the key in chat or commit it. The extension does not use a third-party proxy or upload anything to Roblox. Only retrieve assets you own or are authorized to use. Hiraexport is independent and is not affiliated with Roblox Corporation.
 
 ## Load locally
 
 1. Open `chrome://extensions` (or `edge://extensions`) and enable **Developer mode**.
 2. Choose **Load unpacked** and select this repository folder.
-3. Open a Roblox catalog clothing item page. A Hiraexport card appears on supported catalog URLs.
+3. In the extension popup, enter your Open Cloud API key and choose **Gunakan untuk sesi ini**.
+4. Open a Roblox classic clothing catalog page and click **Download template** on the Hiraexport card.
 
-No backend or cookie-reading permission is used. Sign in to Roblox in the browser if Roblox requires it to deliver the asset; the browser manages its own session. The extension requests only Roblox catalog/asset pages and the public thumbnail endpoint.
+The key must have Roblox's `legacy-asset:manage` permission. Hiraexport never reads Roblox login cookies. The key is stored only in extension session storage and is sent to Roblox Open Cloud.

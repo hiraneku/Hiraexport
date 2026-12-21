@@ -1,23 +1,81 @@
+const KEY_NAME = 'robloxOpenCloudKey';
+const OPEN_CLOUD_URL = id => `https://apis.roblox.com/asset-delivery-api/v1/assetId/${id}`;
+
+async function resolveAsset(assetId, apiKey) {
+  const response = await fetch(OPEN_CLOUD_URL(assetId), {
+    headers: { 'x-api-key': apiKey }
+  });
+  if (!response.ok) {
+    let detail = '';
+    try {
+      const body = await response.json();
+      detail = body.errors?.[0]?.message || body.message || '';
+    } catch { /* response wasn't JSON */ }
+    throw new Error(detail || `Roblox Open Cloud menolak aset (HTTP ${response.status}).`);
+  }
+  const payload = await response.json();
+  if (typeof payload.location !== 'string') throw new Error('Roblox tidak memberikan URL aset.');
+  const url = new URL(payload.location);
+  if (url.protocol !== 'https:' || !url.hostname.endsWith('.rbxcdn.com')) {
+    throw new Error('Roblox mengembalikan lokasi aset yang tidak dikenali.');
+  }
+  return url.href;
+}
+
+async function fetchAssetContent(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`Gagal mengambil konten dari CDN Roblox (HTTP ${response.status}).`);
+  return { response, mime: (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase() };
+}
+
+async function downloadClassicTemplate(itemId, apiKey) {
+  const itemUrl = await resolveAsset(itemId, apiKey);
+  const { response: itemResponse, mime } = await fetchAssetContent(itemUrl);
+  if (mime.startsWith('image/')) {
+    return { url: itemResponse.url || itemUrl, filename: `Hiraexport/${itemId}.png` };
+  }
+  const xml = await itemResponse.text();
+  const match = xml.match(/<Content\s+name=["'](?:ShirtTemplate|PantsTemplate|Graphic)["'][^>]*>[\s\S]*?<url>[^<]*?(?:\?|&amp;|&)id=(\d+)[^<]*<\/url>[\s\S]*?<\/Content>/i);
+  if (!match) throw new Error('Respons item bukan classic shirt, pants, atau T-shirt dengan tekstur yang dikenali.');
+
+  const textureId = match[1];
+  const textureUrl = await resolveAsset(textureId, apiKey);
+  const { response: textureResponse, mime: textureMime } = await fetchAssetContent(textureUrl);
+  if (!textureMime.startsWith('image/')) throw new Error(`Tekstur ${textureId} tidak dikirim sebagai gambar.`);
+  return { url: textureResponse.url || textureUrl, filename: `Hiraexport/${itemId}.png` };
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message?.type !== 'HIRAEXPORT_DOWNLOAD_TEXTURE') return;
-  const itemId = String(message.itemId ?? '');
-  const textureId = String(message.textureId ?? '');
-  if (!/^\d{1,20}$/.test(itemId) || !/^\d{1,20}$/.test(textureId) || Number(itemId) <= 0 || Number(textureId) <= 0) {
-    sendResponse({ ok: false, error: 'ID item atau tekstur tidak valid.' });
+  if (message?.type === 'HIRAEXPORT_SAVE_OPEN_CLOUD_KEY') {
+    const key = String(message.apiKey ?? '').trim();
+    if (key.length < 16 || key.length > 512) {
+      sendResponse({ ok: false, error: 'API key tampak tidak valid.' });
+      return;
+    }
+    chrome.storage.session.set({ [KEY_NAME]: key }).then(() => sendResponse({ ok: true }));
+    return true;
+  }
+  if (message?.type === 'HIRAEXPORT_CLEAR_OPEN_CLOUD_KEY') {
+    chrome.storage.session.remove(KEY_NAME).then(() => sendResponse({ ok: true }));
+    return true;
+  }
+  if (message?.type !== 'HIRAEXPORT_DOWNLOAD_TEMPLATE') return;
+  const itemId = String(message.assetId ?? '');
+  if (!/^\d{1,20}$/.test(itemId) || Number(itemId) <= 0) {
+    sendResponse({ ok: false, error: 'ID aset tidak valid.' });
     return;
   }
-  // Download via Roblox's own URL; Chrome handles any browser-managed Roblox
-  // session. Hiraexport never reads or stores cookie values.
-  chrome.downloads.download({
-    url: `https://assetdelivery.roblox.com/v1/asset?id=${textureId}`,
-    filename: `Hiraexport/${itemId}.png`,
-    saveAs: true,
-    conflictAction: 'uniquify'
-  }, downloadId => {
-    const error = chrome.runtime.lastError;
-    sendResponse(error || downloadId === undefined
-      ? { ok: false, error: error?.message || 'Unduhan tidak dapat dimulai.' }
-      : { ok: true, downloadId });
-  });
+  chrome.storage.session.get(KEY_NAME).then(async stored => {
+    const apiKey = stored[KEY_NAME];
+    if (!apiKey) throw new Error('Simpan API key Open Cloud Roblox di popup ekstensi untuk sesi ini terlebih dahulu.');
+    return downloadClassicTemplate(itemId, apiKey);
+  }).then(({ url, filename }) => new Promise((resolve, reject) => {
+    chrome.downloads.download({ url, filename, saveAs: true, conflictAction: 'uniquify' }, downloadId => {
+      const error = chrome.runtime.lastError;
+      if (error || downloadId === undefined) reject(new Error(error?.message || 'Unduhan tidak dapat dimulai.'));
+      else resolve(downloadId);
+    });
+  })).then(downloadId => sendResponse({ ok: true, downloadId }))
+    .catch(error => sendResponse({ ok: false, error: error?.message || 'Gagal mengambil template.' }));
   return true;
 });

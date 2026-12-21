@@ -1,11 +1,15 @@
 {
   "manifest_version": 3,
   "name": "Hiraexport — Clothing Helper",
-  "version": "0.1.0",
-  "description": "Classic clothing template helper and public preview for Roblox catalog items.",
+  "version": "0.2.0",
+  "description": "Classic clothing template helper for Roblox catalog items.",
   "action": { "default_popup": "popup.html" },
-  "permissions": ["downloads"],
-  "host_permissions": ["https://thumbnails.roblox.com/*", "https://www.roblox.com/*", "https://assetdelivery.roblox.com/*"],
+  "permissions": ["downloads", "storage"],
+  "host_permissions": [
+    "https://thumbnails.roblox.com/*",
+    "https://apis.roblox.com/*",
+    "https://*.rbxcdn.com/*"
+  ],
   "background": { "service_worker": "background.js" },
   "content_scripts": [
     {
@@ -13,12 +17,6 @@
       "js": ["content.js"],
       "css": ["styles.css"],
       "run_at": "document_idle"
-    }
-  ],
-  "web_accessible_resources": [
-    {
-      "resources": ["page-bridge.js"],
-      "matches": ["https://www.roblox.com/*", "https://roblox.com/*"]
     }
   ]
 }

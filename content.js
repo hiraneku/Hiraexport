@@ -2,46 +2,9 @@
   const ROOT_ID = 'hiraexport-widget';
   const idMatch = location.pathname.match(/^\/catalog\/(\d+)/);
   if (!idMatch || document.getElementById(ROOT_ID)) return;
-
   const assetId = idMatch[1];
   const catalogUrl = `https://www.roblox.com/catalog/${assetId}/`;
-  let bridgeReady;
-  const bridge = document.createElement('script');
-  bridge.src = chrome.runtime.getURL('page-bridge.js');
-  bridge.onload = () => bridge.remove();
-  bridge.onerror = () => { bridge.remove(); };
-  bridgeReady = new Promise(resolve => {
-    bridge.addEventListener('load', () => resolve(true), { once: true });
-    bridge.addEventListener('error', () => resolve(false), { once: true });
-    (document.head || document.documentElement).appendChild(bridge);
-  });
-
-  function resolveTemplateId() {
-    return new Promise(async (resolve, reject) => {
-      if (!(await bridgeReady)) return reject(new Error('Gagal memuat helper di halaman Roblox. Muat ulang halaman dan coba lagi.'));
-      const requestId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      const timeout = setTimeout(() => {
-        window.removeEventListener('message', listener);
-        reject(new Error('Roblox tidak mengembalikan data item (timeout).'));
-      }, 15000);
-      const listener = event => {
-        const data = event.data;
-        if (event.source !== window || event.origin !== location.origin || data?.source !== 'hiraexport-extension' || data?.type !== 'classic-template-result' || data.requestId !== requestId) return;
-        clearTimeout(timeout);
-        window.removeEventListener('message', listener);
-        if (!data.result?.ok) return reject(new Error(data.result?.error || `Roblox menolak permintaan (HTTP ${data.result?.status || 'unknown'}).`));
-        const xml = new DOMParser().parseFromString(String(data.result.body || ''), 'application/xml');
-        const templateUrl = xml.querySelector('Content[name="ShirtTemplate"] url, Content[name="PantsTemplate"] url, Content[name="Graphic"] url')?.textContent || '';
-        const match = templateUrl.match(/[?&]id=(\d+)/i);
-        if (!match) return reject(new Error('ID ini tidak mengembalikan tekstur classic shirt/pants yang dikenali.'));
-        resolve(match[1]);
-      };
-      window.addEventListener('message', listener);
-      window.postMessage({ source: 'hiraexport-extension', type: 'resolve-classic-template', requestId, assetId }, location.origin);
-    });
-  }
   const thumbUrl = `https://thumbnails.roblox.com/v1/assets?assetIds=${assetId}&size=420x420&format=Png&isCircular=false`;
-  let thumbImageUrl = '';
 
   const root = document.createElement('section');
   root.id = ROOT_ID;
@@ -61,51 +24,47 @@
       <p class="he-status" role="status" aria-live="polite"></p>
     </div>`;
   document.documentElement.appendChild(root);
-
   const panel = root.querySelector('.he-panel');
   const toggle = root.querySelector('.he-toggle');
   const status = root.querySelector('.he-status');
   root.querySelector('.he-id code').textContent = assetId;
   root.querySelector('.he-original').href = catalogUrl;
-
-  const show = (open) => {
+  const show = open => {
     panel.hidden = !open;
     toggle.setAttribute('aria-expanded', String(open));
   };
   toggle.addEventListener('click', () => show(panel.hidden));
   root.querySelector('.he-close').addEventListener('click', () => show(false));
   root.querySelector('.he-download').addEventListener('click', async () => {
-    status.textContent = 'Mencari ID tekstur classic clothing…';
+    status.textContent = 'Mengambil aset melalui Roblox Open Cloud…';
     try {
-      const textureId = await resolveTemplateId();
-      const result = await chrome.runtime.sendMessage({ type: 'HIRAEXPORT_DOWNLOAD_TEXTURE', itemId: assetId, textureId });
+      const result = await chrome.runtime.sendMessage({ type: 'HIRAEXPORT_DOWNLOAD_TEMPLATE', assetId });
       if (!result?.ok) throw new Error(result?.error || 'Unduhan gagal dimulai.');
-      status.textContent = `Tekstur ${textureId} ditemukan. Periksa unduhan browser.`;
+      status.textContent = 'Unduhan dimulai. Periksa folder unduhan.';
     } catch (error) {
-      status.textContent = error?.message || 'Unduhan gagal. Pastikan kamu sudah masuk ke Roblox.';
+      status.textContent = error?.message || 'Gagal mengambil template.';
     }
   });
   root.querySelector('.he-copy').addEventListener('click', async () => {
     try {
       await navigator.clipboard.writeText(assetId);
-      status.textContent = 'Item ID copied.';
+      status.textContent = 'ID item disalin.';
     } catch {
-      status.textContent = `Item ID: ${assetId} (copy unavailable)`;
+      status.textContent = `ID item: ${assetId}`;
     }
   });
   root.querySelector('.he-preview').addEventListener('click', async () => {
-    status.textContent = 'Loading public preview…';
+    status.textContent = 'Memuat pratinjau publik…';
     try {
       const response = await fetch(thumbUrl);
-      if (!response.ok) throw new Error('Thumbnail request failed');
+      if (!response.ok) throw new Error();
       const data = await response.json();
-      const image = data.data?.[0];
-      if (!image?.imageUrl) throw new Error('No preview available');
-      thumbImageUrl = image.imageUrl;
-      window.open(thumbImageUrl, '_blank', 'noopener,noreferrer');
-      status.textContent = 'Opened Roblox’s public preview image.';
+      const imageUrl = data.data?.[0]?.imageUrl;
+      if (!imageUrl) throw new Error();
+      window.open(imageUrl, '_blank', 'noopener,noreferrer');
+      status.textContent = 'Pratinjau Roblox dibuka.';
     } catch {
-      status.textContent = 'Preview unavailable. Try opening the item on Roblox.';
+      status.textContent = 'Pratinjau tidak tersedia.';
     }
   });
 })();
