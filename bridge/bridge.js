@@ -62,6 +62,9 @@
   let stopped = false;
   const regionFields = new WeakMap(); // map object -> property name holding regions
   const knownPonies = new Map(); // id -> { pony, lastSeen } captured from look queue
+  let domLViews = [];
+  let lastTestabilityCount = 0;
+  let lastDomContextCount = 0;
 
   /* ---------------- small helpers ---------------- */
 
@@ -182,6 +185,7 @@
     let testabilities = [];
     try {
       testabilities = pageWin().getAllAngularTestabilities?.() || [];
+      lastTestabilityCount = Array.isArray(testabilities) ? testabilities.length : 0;
     } catch {
       testabilities = [];
     }
@@ -295,6 +299,7 @@
   }
 
   let rootLView = null;
+  const ponyByEl = new WeakMap(); // pony-box element -> resolved pony entity
   function looksLikeLView(v) {
     return (
       Array.isArray(v) && v.length >= 20 &&
@@ -337,6 +342,26 @@
     }
     return null;
   }
+  function collectLViewComponents(root, cap) {
+    const out = [];
+    if (!looksLikeLView(root)) return out;
+    const seen = new Set([root]);
+    const queue = [root];
+    let processed = 0;
+    while (queue.length && processed < 4000 && out.length < cap) {
+      const lv = queue.shift();
+      processed++;
+      if (lv[8] && typeof lv[8] === 'object') out.push(lv[8]);
+      for (let i = 0; i < lv.length; i++) {
+        const c = lv[i];
+        if (!Array.isArray(c) || seen.has(c)) continue;
+        seen.add(c);
+        if (looksLikeLView(c)) queue.push(c);
+        else for (const x of c) if (looksLikeLView(x) && !seen.has(x)) { seen.add(x); queue.push(x); }
+      }
+    }
+    return out;
+  }
   function resolveComponent(el) {
     if (!el) return null;
     if (!rootLView) rootLView = findRootLView();
@@ -357,14 +382,31 @@
     let els = [];
     try { els = doc.querySelectorAll('pony-box, .pony-box'); } catch { els = []; }
     for (const el of els) {
-      let pony = null;
-      try { pony = resolveComponent(el)?.pony || null; } catch { pony = null; }
+      let pony = ponyByEl.get(el) || null;
+      if (!pony) {
+        try { pony = resolveComponent(el)?.pony || null; } catch { pony = null; }
+      }
+      if (!pony && Array.isArray(el.__ngContext__)) {
+        for (const item of el.__ngContext__) {
+          if (!looksLikeLView(item)) continue;
+          if (!domLViews.includes(item)) domLViews.push(item);
+          const comp = walkLViewTree(item, el);
+          if (comp?.pony) { pony = comp.pony; break; }
+        }
+      }
+      if (!pony) {
+        for (const lv of domLViews) {
+          const comp = walkLViewTree(lv, el);
+          if (comp?.pony) { pony = comp.pony; break; }
+        }
+      }
       if (!pony && Array.isArray(el.__ngContext__)) {
         for (const item of el.__ngContext__) {
           if (item?.pony && idString(item.pony)) { pony = item.pony; break; }
           if (item && typeof item === 'object' && idString(item) && (item.B || item.name)) { pony = item; break; }
         }
       }
+      if (pony) ponyByEl.set(el, pony);
       const id = pony ? idString(pony) : null;
       if (id && !byId.has(id) && byId.size < MAX_ENTITIES) byId.set(id, { entity: pony, region: null });
     }
@@ -668,32 +710,54 @@
     nextDomScan = now + 1500;
     const out = [];
     const seen = new Set();
+    const lviews = [];
+    const seenLView = new Set();
     let doc = null;
     try { doc = pageWin().document || document; } catch { doc = document; }
+    const pushObj = (item) => {
+      if (item && typeof item === 'object' && !Array.isArray(item) && !seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
+    };
     const pushEl = (el) => {
       const ctx = el?.__ngContext__;
       if (!Array.isArray(ctx)) return;
       for (const item of ctx) {
-        if (item && typeof item === 'object' && !Array.isArray(item) && !seen.has(item)) {
-          seen.add(item);
-          out.push(item);
+        if (Array.isArray(item) && looksLikeLView(item)) {
+          if (!seenLView.has(item)) { seenLView.add(item); lviews.push(item); }
+        } else {
+          pushObj(item);
         }
       }
     };
     try {
+      const rootComp = pageWin().ng?.getComponent?.(doc.querySelector('app-root'));
+      if (rootComp) pushObj(rootComp);
+    } catch { /* ignore */ }
+    try {
       for (const el of doc.querySelectorAll('app-root, canvas, pony-box, .pony-box')) pushEl(el);
     } catch { /* prioritized scan is best-effort */ }
     let els = [];
-    try { els = doc.querySelectorAll('*'); } catch { return out; }
+    try { els = doc.querySelectorAll('*'); } catch { els = []; }
     let scanned = 0;
     for (const el of els) {
       if (++scanned > 8000 || out.length >= 2000) break;
       pushEl(el);
     }
+    // Component instances from the first few LViews are strong seeds:
+    // the game view component (and through it the game service) lives
+    // in this tree, reachable without any testability registry.
+    let walks = 0;
+    for (const lv of lviews) {
+      if (walks >= 3 || out.length >= 2000) break;
+      walks++;
+      for (const comp of collectLViewComponents(lv, 400)) pushObj(comp);
+    }
+    domLViews = lviews;
+    lastDomContextCount = out.length;
     return out;
   }
-
-
 
   function findGameFrom(seeds) {
     const exact = seeds.find((v) => v?.map && v?.playerCamera?.camera);
@@ -803,7 +867,10 @@
       gameFound: Boolean(game),
       regions,
       knownCaptured: knownPonies.size,
-      ponyBoxes
+      ponyBoxes,
+      providers: providerMaps.size,
+      tests: lastTestabilityCount,
+      domCtx: lastDomContextCount
     };
   }
 
@@ -817,7 +884,7 @@
     try { regions = resolveRegions(game).length; } catch { regions = 0; }
     let ponyBoxes = 0;
     try { ponyBoxes = (pageWin().document || document).querySelectorAll('pony-box, .pony-box').length; } catch { ponyBoxes = 0; }
-    return { players: list, selfId: ownId, debug: { gameFound: Boolean(game), regions, knownCaptured: knownPonies.size, ponyBoxes } };
+    return { players: list, selfId: ownId, debug: { gameFound: Boolean(game), regions, knownCaptured: knownPonies.size, ponyBoxes, providers: providerMaps.size, tests: lastTestabilityCount, domCtx: lastDomContextCount } };
   }
 
   function actionPosition(id) {

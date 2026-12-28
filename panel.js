@@ -306,7 +306,7 @@
       els.bridge.textContent = players.length
         ? `${players.length} player terdeteksi di area yang dimuat client. Klik Track untuk mengikuti posisi, atau .ptc untuk mengunduh skin.`
         : 'Terhubung, tetapi belum ada player terdeteksi. Berjalanlah ke area yang ramai lalu Refresh.' +
-          (result?.debug ? ` Debug: game=${result.debug.gameFound ? 'terdeteksi' : 'tidak ditemukan'}, regions=${result.debug.regions}, tertangkap=${result.debug.knownCaptured}, pony-box=${result.debug.ponyBoxes ?? 0}.` : '');
+          (result?.debug ? ` Debug: game=${result.debug.gameFound ? 'terdeteksi' : 'tidak ditemukan'}, regions=${result.debug.regions}, tertangkap=${result.debug.knownCaptured}, pony-box=${result.debug.ponyBoxes ?? 0}, prov=${result.debug.providers ?? 0}, tests=${result.debug.tests ?? 0}, dom=${result.debug.domCtx ?? 0}.` : '');
       renderPlayers();
     } catch (err) {
       players = [];
