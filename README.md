@@ -13,9 +13,13 @@ Extension browser (Chrome/Chromium, Manifest V3) untuk **export dan import skin 
 
 1. Buka `chrome://extensions`, aktifkan **Developer mode**.
 2. Klik **Load unpacked**, pilih folder repo ini.
-3. Buka <https://pony.town/>, masuk ke world, lalu klik ikon **Hiraexport** — panel akan terbuka di sisi kanan dan tetap terbuka saat kamu bermain.
+3. Buka <https://pony.town/> dan masuk ke world. Di **desktop Chrome**, klik ikon **Hiraexport** — panel akan terbuka di sisi kanan dan tetap terbuka saat kamu bermain. Di **HP/mobile**, panel samping tidak tersedia; gunakan tombol **"H" melayang** di kanan bawah halaman game (lihat catatan mobile di bawah).
 
 ## Cara memakai
+
+### Di HP (mobile)
+
+Side panel hanya ada di Chrome desktop. Di HP, UI-nya adalah **tombol "H" melayang** di kanan bawah halaman game (dibuat `content/inpage-ui.js` dengan Shadow DOM) — klik tombol itu untuk membuka panel yang sama: daftar player, Track, export `.ptc`, dan import/apply. Syaratnya browser HP kamu mendukung extension (Chrome Android versi baru menampilkan extension lewat menu ⋮ bila tersedia; browser berbasis Chromium lain / Firefox Android juga bisa). Browser yang sama sekali tidak mendukung extension tidak bisa menjalankan extension apa pun.
 
 ### Export skin player lain → `.ptc`
 1. Di panel, daftar **Player di world** terisi otomatis (refresh tiap 3 detik selama panel terbuka) — atau klik **↻ Refresh**.
@@ -69,6 +73,7 @@ pony.town (halaman game)
 │                           bila look terenkripsi, posisi, apply ke lokal
 ├── content/content.js      isolated world — relay panel ↔ bridge,
 │                           penegakan toggle + rate-limit, encode .ptc
+├── content/inpage-ui.js    tombol melayang "H" + panel di dalam game (Shadow DOM; jalur UI mobile)
 └── (game)                  Angular app
 
 Extension pages
@@ -88,7 +93,7 @@ Alur data export: `panel → content (tabs.sendMessage) → bridge (window.postM
 - **Posisi exact bersifat heuristik.** Client memakai nama field ter-obfuscate; bridge mencoba pasangan field umum (`x/y`, `pos`, dst.). Bila tidak ditemukan, panel menampilkan **region** (area) saja dan jarak/arah dinonaktifkan — bukan koordinat karangan.
 - **Apply bersifat eksperimental.** Ia berjalan lewat antrian update penampilan game; hasil di world bisa langsung terlihat, tetapi penyimpanan permanen tetap lewat editor karakter. Toy kustom kadang tidak ikut diterapkan (panel akan melaporkannya).
 - Skin player hanya bisa diexport bila look-nya sudah termuat di client (player terlihat / pernah mengantrekan update penampilan saat kamu satu area).
-- Chrome/Edge berbasis Chromium disarankan (side panel API). Firefox tidak didukung di MVP ini.
+- UI ada dua jalur: side panel (Chrome desktop) dan tombol melayang "H" di dalam game (mobile). Keduanya memakai content script yang sama; browser tanpa dukungan extension sama sekali tidak bisa menjalankan keduanya.
 
 ## Pengembangan
 

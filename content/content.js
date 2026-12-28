@@ -149,6 +149,14 @@
     }
   }
 
+  // Internal API for content/inpage-ui.js (same isolated world, loaded
+  // after this file): reuse the one enforcement path for toggles,
+  // rate limits, and pacing instead of duplicating bridge calls.
+  globalThis.__hiraexportContent = Object.freeze({
+    handle,
+    getSettings: () => ({ ...settings })
+  });
+
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // Only our own extension pages may drive the bridge.
     if (sender.id !== chrome.runtime.id) return false;

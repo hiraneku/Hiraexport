@@ -42,7 +42,7 @@
     },
     {
       "matches": ["https://pony.town/*"],
-      "js": ["shared/ptc.js", "shared/geo.js", "content/content.js"],
+      "js": ["shared/ptc.js", "shared/geo.js", "content/content.js", "content/inpage-ui.js"],
       "run_at": "document_idle"
     }
   ],
