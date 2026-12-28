@@ -605,7 +605,25 @@
   }
 
   function isRegionLike(value) {
-    return Boolean(value && typeof value === 'object' && (Array.isArray(value.entities) || ArrayBuffer.isView(value.tiles)));
+    if (!value || typeof value !== 'object') return false;
+    if (Array.isArray(value.entities) || ArrayBuffer.isView(value.tiles)) return true;
+    // Alternate shapes: an entity collection (array or Map) under any
+    // (possibly mangled) property name.
+    let descriptors = null;
+    try { descriptors = Object.getOwnPropertyDescriptors(value); } catch { return false; }
+    for (const d of Object.values(descriptors)) {
+      const val = d?.value;
+      if (Array.isArray(val) && val.length > 0 && val.length <= 4096) {
+        const first = val[0];
+        if (first && typeof first === 'object' && idString(first)) return true;
+      } else if (val && Object.prototype.toString.call(val) === '[object Map]') {
+        try {
+          const first = val.values().next().value;
+          if (first && typeof first === 'object' && idString(first)) return true;
+        } catch { /* ignore */ }
+      }
+    }
+    return false;
   }
 
   // Score a candidate regions array: 2 = has entities arrays (strong),
@@ -616,13 +634,18 @@
     let like = 0;
     let withEntities = 0;
     let withTiles64 = 0;
+    let withCoords = 0;
     for (const item of sample) {
       if (isRegionLike(item)) like++;
       if (Array.isArray(item?.entities)) withEntities++;
       if (ArrayBuffer.isView(item?.tiles) && item.tiles.length === 64) withTiles64++;
+      if (Number.isSafeInteger(item?.x) && Number.isSafeInteger(item?.y)) withCoords++;
     }
     if (like < Math.ceil(sample.length / 2)) return 0;
-    return withEntities > 0 ? 2 : (withTiles64 > 0 ? 1 : 0);
+    if (withEntities > 0) return 2;
+    // Tiles signature, or a grid of regions carrying x/y coordinates.
+    // (Server/catalogue arrays have neither and never score here.)
+    return (withTiles64 > 0 || withCoords >= Math.ceil(sample.length / 2)) ? 1 : 0;
   }
 
   function regionsOf(map) {
@@ -646,6 +669,23 @@
     if (best) {
       regionFields.set(map, best.key);
       return best.value;
+    }
+    return [];
+  }
+
+  // Regions directly on an object, or one hop below it (the usual
+    // game-service -> map -> regions shape, under any field names).
+  function regionsFromService(s) {
+    const direct = regionsOf(s);
+    if (direct.length) return direct;
+    let props = [];
+    try { props = Object.values(Object.getOwnPropertyDescriptors(s)); } catch { props = []; }
+    for (const p of props) {
+      const v = p?.value;
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        const r = regionsOf(v);
+        if (r.length) return r;
+      }
     }
     return [];
   }
@@ -863,12 +903,48 @@
     }
   }
 
+  // Entities of a region: the classic `entities` array, or any
+  // array/Map property (any name) whose items look like entities
+  // (entitiesById-style collections included).
+  function entitiesOfRegion(region) {
+    if (!region || typeof region !== 'object') return [];
+    if (Array.isArray(region.entities)) return region.entities;
+    let descriptors = null;
+    try { descriptors = Object.getOwnPropertyDescriptors(region); } catch { return []; }
+    for (const d of Object.values(descriptors)) {
+      const val = d?.value;
+      if (Array.isArray(val) && val.length > 0 && val.length <= 5000) {
+        const first = val[0];
+        if (first && typeof first === 'object' && idString(first) &&
+            (typeof first.B === 'string' || typeof first.name === 'string' || Array.isArray(first.options))) {
+          return val;
+        }
+      }
+    }
+    for (const d of Object.values(descriptors)) {
+      const val = d?.value;
+      if (val && Object.prototype.toString.call(val) === '[object Map]') {
+        try {
+          const first = val.values().next().value;
+          if (first && typeof first === 'object' && idString(first)) {
+            const out = [];
+            for (const item of val.values()) {
+              if (out.length >= 5000) break;
+              out.push(item);
+            }
+            return out;
+          }
+        } catch { /* ignore */ }
+      }
+    }
+    return [];
+  }
+
   function collectEntities() {
     const byId = new Map();
     for (const region of resolveRegions(game)) {
       if (byId.size >= MAX_ENTITIES) break;
-      if (!Array.isArray(region.entities)) continue;
-      for (const entity of region.entities) {
+      for (const entity of entitiesOfRegion(region)) {
         if (byId.size >= MAX_ENTITIES) break;
         const id = idString(entity);
         if (!id || byId.has(id)) continue;
@@ -880,8 +956,7 @@
     if (!byId.size && directRegions.length && regionScore(directRegions) > 0) {
       for (const region of directRegions) {
         if (byId.size >= MAX_ENTITIES) break;
-        if (!region || !Array.isArray(region.entities)) continue;
-        for (const entity of region.entities) {
+        for (const entity of entitiesOfRegion(region)) {
           if (byId.size >= MAX_ENTITIES) break;
           const id = idString(entity);
           if (!id || byId.has(id)) continue;
@@ -1245,7 +1320,7 @@
       try { if (regionsOf(seed).length) return seed; } catch { /* ignore */ }
       // Expensive recursive check is capped; the deep provider-graph
       // search covers the remaining seeds incrementally.
-      if (deepChecked >= 60) continue;
+      if (deepChecked >= 250) continue;
       deepChecked++;
       if (looksLikeGame(seed)) return seed;
       let children = [];
@@ -1284,9 +1359,18 @@
       const d = Object.getOwnPropertyDescriptors(v);
       if (isMapLike(d.records?.value)) return false; // injector
       if (d.factory && d.value) return false; // provider record
+      // Server/catalogue entries ({id, name, population, ...}) are not ponies.
+      if (d.population || d.playerCount || d.maxPlayers || d.capacity || d.onlinePlayers || d.address || d.hostname) return false;
     } catch { /* ignore */ }
-    return typeof v.B === 'string' || typeof v.name === 'string' ||
-      Array.isArray(v.options) || 'options' in v || v.Ra !== undefined || v.look !== undefined;
+    const hasB = typeof v.B === 'string' && v.B.length > 0;
+    const hasName = typeof v.name === 'string' && v.name.length > 0;
+    if (!hasB && !hasName) return false;
+    // `B` is the pony name field in the current build. A bare `name`
+    // field is shared with server/catalogue entries, so it only counts
+    // together with a pony-only marker (toy options / look data).
+    if (hasB) return true;
+    return Array.isArray(v.options) || 'options' in v ||
+      v.Ra !== undefined || v.look !== undefined || v.info !== undefined;
   }
   /* Injector closure: starting from the values in captured provider
    * maps, follow injector -> parent-injector links (under ANY field
@@ -1526,8 +1610,12 @@
           current = findGameFrom(services);
           if (!current) {
             for (const s of services.slice(0, 5000)) {
-              const r = regionsOf(s);
-              if (r.length) { directRegions = r; break; }
+              const r = regionsFromService(s);
+              if (r.length) {
+                directRegions = r;
+                try { if (s.events || s.map || s.yb) current = s; } catch { /* ignore */ }
+                break;
+              }
             }
           }
         } catch { /* ignore */ }

@@ -155,3 +155,41 @@ childInjector.zz.set(InjectorToken, { factory: () => childInjector, value: child
     ctx.__hiraexportBridge?.stop?.();
   }
 });
+
+test('deep search: server-list entries are never harvested as players', async () => {
+  const { ctx, call } = loadBridge();
+  try {
+    vm.runInContext(`
+class FakeGameService {}
+class InjectorToken {}
+class ServerListService {}
+const fakeMap = { aa: [] };
+const game = { bb: fakeMap, events: {}, R: { isConnected: true } };
+const serverService = { servers: [
+  { id: 1, name: 'Safe server', population: 42 },
+  { id: 2, name: '18+ Russian', population: 7 },
+  { id: 3, name: 'Safe Indonesian', population: 99 }
+]};
+const rootInjector = { zz: new Map() };
+rootInjector.zz.set(FakeGameService, { factory: () => game, value: game, multi: false });
+rootInjector.zz.set(ServerListService, { factory: () => serverService, value: serverService, multi: false });
+const childInjector = { zz: new Map(), qq: rootInjector };
+childInjector.zz.set(InjectorToken, { factory: () => childInjector, value: childInjector, multi: false });
+`, ctx);
+    // Give the deep search time to walk the graph, then verify the
+    // server entries were visited but NOT harvested as players.
+    const deadline = Date.now() + 4000;
+    let list = null;
+    while (Date.now() < deadline) {
+      list = await call('listPlayers', {});
+      if (list.debug.deep > 0 && list.debug.inj > 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.equal(list.players.length, 0);
+    assert.equal(list.debug.disc, 0);
+    assert.ok(list.debug.deep > 0, `deep=${list.debug.deep}`);
+    assert.ok(list.debug.inj > 0, `inj=${list.debug.inj}`);
+  } finally {
+    ctx.__hiraexportBridge?.stop?.();
+  }
+});
