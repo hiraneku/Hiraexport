@@ -127,6 +127,10 @@
         if (rateLimited('listPlayers', 400)) return { players: [], selfId: null, denied: 'rate-limited' };
         return callBridge('listPlayers', {});
       }
+      case 'clicked': {
+        if (rateLimited('clicked', 300)) return { clicked: null, denied: 'rate-limited' };
+        return callBridge('clicked', {});
+      }
       case 'position': {
         if (!settings.allowTracking) return { found: false, denied: 'tracking-disabled' };
         if (rateLimited('position', 300)) return { found: false, denied: 'rate-limited' };

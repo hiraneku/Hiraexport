@@ -37,6 +37,7 @@ lv[1] = { type: 1, blueprint: [] };
 lv[8] = comp;
 const fakeEl = { __ngContext__: [lv], shadowRoot: null };
 globalThis.__fakeEl = fakeEl;
+lv[0] = fakeEl;
 document.querySelectorAll = (sel) => (sel === '*' ? [globalThis.__fakeEl] : []);
 `;
 
@@ -48,9 +49,17 @@ function loadTwoRealm() {
     setInterval,
     clearInterval,
     performance,
-    document: { scripts: [], hidden: false, querySelectorAll: () => [], querySelector: () => null },
+    document: {
+      scripts: [],
+      hidden: false,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      addEventListener: (type, fn) => { pageSandbox.__docListeners[type] = fn; },
+      removeEventListener: (type, fn) => { if (pageSandbox.__docListeners[type] === fn) delete pageSandbox.__docListeners[type]; }
+    },
     location: { origin: 'https://pony.town', href: 'https://pony.town/' }
   };
+  pageSandbox.__docListeners = {};
   pageSandbox.window = pageSandbox;
   pageSandbox.globalThis = pageSandbox;
   vm.createContext(pageSandbox);
@@ -154,6 +163,27 @@ test('page realm: poller component seeds rescue discovery when probe arrives too
     }
     assert.ok(list.debug.ps >= 1, `ps=${list.debug.ps}`);
     assert.equal(list.debug.pp, 0);
+  } finally {
+    ctx.__hiraexportBridge?.stop?.();
+  }
+});
+
+test('page realm: pony-box click in page is published and read by the bridge', async () => {
+  const { ctx, pageSandbox, loadBridge, call } = loadTwoRealm();
+  try {
+    loadBridge();
+    vm.runInContext(PAGE_GRAPH, pageSandbox);
+    vm.runInContext(`
+globalThis.__fakeEl.__ngContext__[0][8] = { pony: { j: 555, B: 'BoxClick', x: 1, y: 2, options: [] } };
+globalThis.__fakeEl.closest = function (sel) { return sel.indexOf('pony-box') >= 0 ? globalThis.__fakeEl : null; };
+`, pageSandbox);
+    const fakeEl = vm.runInContext('globalThis.__fakeEl', pageSandbox);
+    const handler = pageSandbox.__docListeners.pointerdown;
+    assert.equal(typeof handler, 'function');
+    handler({ target: fakeEl });
+    const r = await call('clicked', {});
+    assert.equal(r.clicked?.id, '555');
+    assert.equal(r.clicked?.name, 'BoxClick');
   } finally {
     ctx.__hiraexportBridge?.stop?.();
   }

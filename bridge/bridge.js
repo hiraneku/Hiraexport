@@ -29,7 +29,7 @@
   const REQUEST_TYPE = 'hiraexport:bridge-request';
   const RESULT_TYPE = 'hiraexport:bridge-result';
   const UUID_RE = /^[a-f0-9-]{36}$/;
-  const ACTIONS = ['status', 'listPlayers', 'snapshot', 'position', 'apply'];
+  const ACTIONS = ['status', 'listPlayers', 'snapshot', 'position', 'apply', 'clicked'];
   const MAX_ENTITIES = 5000;
   const MAX_SPEC_BYTES = 12000000;
 
@@ -70,6 +70,7 @@
   let lastDeepVisited = 0;
   let deepState = null;
   const discoveredEntities = new Map(); // id -> { entity, lastSeen } from deep search
+  let lastClicked = null; // { pony, at } from bridge-side click listener
 
   /* ---------------- small helpers ---------------- */
 
@@ -290,6 +291,57 @@
       '        }',
       '      } catch (e) {}',
       '    }',
+      '    function compForEl(el) {',
+      '      try {',
+      "        var ng = W.ng;", 
+      "        if (ng && typeof ng.getComponent === 'function') {", 
+      '          try { var c = ng.getComponent(el); if (c && c.pony) return c; } catch (e) {}',
+      '        }',
+      '      } catch (e) {}',
+      '      try {',
+      '        var ctx = el.__ngContext__;',
+      '        if (Array.isArray(ctx)) {',
+      '          for (var i = 0; i < ctx.length; i++) {',
+      '            var lv = ctx[i];',
+      '            if (!looksLView(lv)) continue;',
+      '            var queue = [lv];',
+      '            var seenQ = new Set(queue);',
+      '            var processedQ = 0;',
+      '            while (queue.length && processedQ < 8000) {',
+      '              var cur = queue.shift();',
+      '              processedQ++;',
+      "              try { if (cur[1] && cur[1].type === 1 && cur[0] === el && cur[8] && cur[8].pony) return cur[8]; } catch (e) {}", 
+      '              for (var j = 0; j < cur.length; j++) {',
+      '                var ch = cur[j];',
+      '                if (!Array.isArray(ch) || seenQ.has(ch)) continue;',
+      '                seenQ.add(ch);',
+      '                if (looksLView(ch)) queue.push(ch);',
+      '                else for (var k = 0; k < ch.length; k++) {',
+      '                  var x = ch[k];',
+      '                  if (looksLView(x) && !seenQ.has(x)) { seenQ.add(x); queue.push(x); }',
+      '                }',
+      '              }',
+      '            }',
+      '          }',
+      '        }',
+      '      } catch (e) {}',
+      '      return null;',
+      '    }',
+      '    function onPointerDown(e) {',
+      '      try {',
+      '        var t = e.target;',
+      "        if (!t || !t.closest) return;", 
+      "        var box = t.closest('pony-box, .pony-box');", 
+      '        if (!box) {',
+      "          var titled = t.closest('[title=\"Player options\"]');", 
+      "          if (titled) box = titled.closest('pony-box, .pony-box') || titled;", 
+      '        }',
+      '        if (!box) return;',
+      '        var comp = compForEl(box);',
+      '        if (comp && comp.pony) W.__hiraexportClicked = { pony: comp.pony, at: Date.now() };',
+      '      } catch (e) {}',
+      '    }',
+      "    try { document.addEventListener('pointerdown', onPointerDown, true); } catch (e) {}", 
       '    var tries = 0;',
       '    var iv = setInterval(function () {',
       '      tries++;',
@@ -298,7 +350,7 @@
       '      scanTestabilities();',
       '      if (seeds.length >= 200 || tries > 160) clearInterval(iv);',
       '    }, 250);',
-      '    W.__hiraexportStopPoller = function () { try { clearInterval(iv); } catch (e) {} };',
+      "    W.__hiraexportStopPoller = function () { try { clearInterval(iv); } catch (e) {} try { document.removeEventListener('pointerdown', onPointerDown, true); } catch (e) {} };",
       '  } catch (e) {}',
       '})();'
     ].join('\n');
@@ -694,6 +746,36 @@
     return '';
   }
 
+  function ponyFromElement(el) {
+    if (!el || typeof el !== 'object') return null;
+    let pony = ponyByEl.get(el) || null;
+    if (!pony) {
+      try { pony = resolveComponent(el)?.pony || null; } catch { pony = null; }
+    }
+    if (!pony && Array.isArray(el.__ngContext__)) {
+      for (const item of el.__ngContext__) {
+        if (!looksLikeLView(item)) continue;
+        if (!domLViews.includes(item)) domLViews.push(item);
+        const comp = walkLViewTree(item, el);
+        if (comp?.pony) { pony = comp.pony; break; }
+      }
+    }
+    if (!pony) {
+      for (const lv of domLViews) {
+        const comp = walkLViewTree(lv, el);
+        if (comp?.pony) { pony = comp.pony; break; }
+      }
+    }
+    if (!pony && Array.isArray(el.__ngContext__)) {
+      for (const item of el.__ngContext__) {
+        if (item?.pony && idString(item.pony)) { pony = item.pony; break; }
+        if (item && typeof item === 'object' && idString(item) && (item.B || item.name)) { pony = item; break; }
+      }
+    }
+    if (pony) ponyByEl.set(el, pony);
+    return pony;
+  }
+
   function domPonyEntries(byId) {
     let doc = null;
     try { doc = pageWin().document || document; } catch { doc = document; }
@@ -709,31 +791,7 @@
       }
     } catch { /* ignore */ }
     for (const el of els) {
-      let pony = ponyByEl.get(el) || null;
-      if (!pony) {
-        try { pony = resolveComponent(el)?.pony || null; } catch { pony = null; }
-      }
-      if (!pony && Array.isArray(el.__ngContext__)) {
-        for (const item of el.__ngContext__) {
-          if (!looksLikeLView(item)) continue;
-          if (!domLViews.includes(item)) domLViews.push(item);
-          const comp = walkLViewTree(item, el);
-          if (comp?.pony) { pony = comp.pony; break; }
-        }
-      }
-      if (!pony) {
-        for (const lv of domLViews) {
-          const comp = walkLViewTree(lv, el);
-          if (comp?.pony) { pony = comp.pony; break; }
-        }
-      }
-      if (!pony && Array.isArray(el.__ngContext__)) {
-        for (const item of el.__ngContext__) {
-          if (item?.pony && idString(item.pony)) { pony = item.pony; break; }
-          if (item && typeof item === 'object' && idString(item) && (item.B || item.name)) { pony = item; break; }
-        }
-      }
-      if (pony) ponyByEl.set(el, pony);
+      const pony = ponyFromElement(el);
       const id = pony ? idString(pony) : null;
       if (id && !byId.has(id) && byId.size < MAX_ENTITIES) byId.set(id, { entity: pony, region: null });
     }
@@ -776,6 +834,141 @@
     return [];
   }
 
+  /* ---------------- click-to-select ----------------
+   * Reference mechanism (skingrabber): a capture-phase pointerdown
+   * listener watches clicks on `pony-box` entries (the game's own
+   * player list; the component instance holds `.pony`). The page-realm
+   * poller does the same inside the page and publishes the clicked
+   * pony on window.__hiraexportClicked; this bridge-side listener is
+   * the MAIN-world/sandbox fallback. Canvas clicks are hit-tested
+   * against known entity positions when a camera transform can be
+   * derived (best-effort; the vanilla client does no entity picking).
+   */
+  function setClicked(pony) {
+    if (!pony || typeof pony !== 'object') return;
+    const id = idString(pony);
+    if (!id) return;
+    lastClicked = { pony, at: Date.now() };
+    knownPonies.set(id, { pony, lastSeen: Date.now() });
+  }
+  function readClickedPony() {
+    let best = lastClicked;
+    try {
+      const pub = pageWin().__hiraexportClicked;
+      if (pub && pub.pony && typeof pub.pony === 'object' && Number.isFinite(pub.at)) {
+        if (!best || pub.at > best.at) best = { pony: pub.pony, at: pub.at };
+      }
+    } catch { /* ignore */ }
+    if (!best || !idString(best.pony)) return null;
+    if (Date.now() - best.at > 30 * 60 * 1000) return null;
+    return best;
+  }
+  function clickedDto() {
+    const rec = readClickedPony();
+    if (!rec) return null;
+    const id = idString(rec.pony);
+    if (!id) return null;
+    let dto = null;
+    try {
+      const byId = collectEntities();
+      const entry = byId.get(id);
+      if (entry) dto = entityDto(id, entry, idString(findOwn(byId)));
+    } catch { /* ignore */ }
+    if (!dto) {
+      const pos = extractPosition(rec.pony, null);
+      dto = {
+        id,
+        name: ponyName(rec.pony),
+        isSelf: false,
+        x: pos ? pos.x : null,
+        y: pos ? pos.y : null,
+        precision: pos ? pos.precision : 'unknown'
+      };
+    }
+    return { ...dto, at: rec.at };
+  }
+  function actionClicked() {
+    return { clicked: clickedDto() };
+  }
+  function findCamera() {
+    const candidates = [game?.playerCamera?.camera, game?.playerCamera, game?.camera];
+    for (const cam of candidates) {
+      if (!cam || typeof cam !== 'object') continue;
+      const x = cam.x;
+      const y = Number.isFinite(cam.actualY) ? cam.actualY : cam.y;
+      const w = cam.w;
+      const h = cam.h;
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+        return { x, y, w, h };
+      }
+    }
+    return null;
+  }
+  function canvasWorldPoint(canvas, clientX, clientY) {
+    const cam = findCamera();
+    if (!cam || !canvas || typeof canvas.getBoundingClientRect !== 'function') return null;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const px = cam.x + ((clientX - rect.left) / rect.width) * cam.w;
+    const py = cam.y + ((clientY - rect.top) / rect.height) * cam.h;
+    // Legacy world->screen scale is a tile multiple; calibrate against
+    // the local player, whom the camera keeps near the centre.
+    let tile = 32;
+    try {
+      const byId = collectEntities();
+      const own = findOwn(byId);
+      const ownPos = own ? extractPosition(own, byId.get(idString(own))?.region) : null;
+      if (ownPos) {
+        let bestErr = Infinity;
+        for (const t of [32, 16, 48, 64, 8]) {
+          const err = Math.abs(ownPos.x * t - (cam.x + cam.w / 2)) + Math.abs(ownPos.y * t - (cam.y + cam.h / 2));
+          if (err < bestErr) { bestErr = err; tile = t; }
+        }
+      }
+    } catch { /* keep default tile */ }
+    return { x: px / tile, y: py / tile, tile };
+  }
+  function canvasClick(e, canvas) {
+    const pt = canvasWorldPoint(canvas, e.clientX, e.clientY);
+    if (!pt) return;
+    const byId = collectEntities();
+    let best = null;
+    let bestPx = 48;
+    for (const entry of byId.values()) {
+      const pos = extractPosition(entry.entity, entry.region);
+      if (!pos) continue;
+      const d = Math.hypot(pos.x - pt.x, pos.y - pt.y) * pt.tile;
+      if (d < bestPx) { bestPx = d; best = entry.entity; }
+    }
+    if (best) setClicked(best);
+  }
+  function onBridgePointerDown(e) {
+    try {
+      const t = e?.target;
+      if (!t || typeof t !== 'object') return;
+      let box = null;
+      try { box = t.closest?.('pony-box, .pony-box') || null; } catch { box = null; }
+      if (!box) {
+        try {
+          const titled = t.closest?.('[title="Player options"]');
+          if (titled) box = titled.closest?.('pony-box, .pony-box') || titled;
+        } catch { box = null; }
+      }
+      if (box) {
+        const pony = ponyFromElement(box);
+        if (pony) setClicked(pony);
+        return;
+      }
+      if (t.tagName && String(t.tagName).toUpperCase() === 'CANVAS') canvasClick(e, t);
+    } catch { /* click handling must never break the game */ }
+  }
+  function installClickListener() {
+    try { document.addEventListener('pointerdown', onBridgePointerDown, true); } catch { /* ignore */ }
+  }
+  function removeClickListener() {
+    try { document.removeEventListener('pointerdown', onBridgePointerDown, true); } catch { /* ignore */ }
+  }
+
   function collectEntities() {
     const byId = new Map();
     for (const region of resolveRegions(game)) {
@@ -807,6 +1000,15 @@
         continue;
       }
       if (byId.size < MAX_ENTITIES) byId.set(id, { entity: rec.pony, region: null });
+    }
+    {
+      const clickedRec = readClickedPony();
+      if (clickedRec) {
+        const cid = idString(clickedRec.pony);
+        if (cid && !byId.has(cid) && byId.size < MAX_ENTITIES) {
+          byId.set(cid, { entity: clickedRec.pony, region: null });
+        }
+      }
     }
     if (!byId.size) {
       for (const [id, rec] of discoveredEntities) {
@@ -1571,7 +1773,8 @@
       inj: lastInjectorCount,
       ek: entityKeys,
       pp: pageProbeCount(),
-      ps: pageSeedCount()
+      ps: pageSeedCount(),
+      clicked: clickedDto()
     };
   }
 
@@ -1587,7 +1790,7 @@
     if (!regions && directRegions.length && regionScore(directRegions) > 0) regions = directRegions.length;
     let ponyBoxes = 0;
     try { ponyBoxes = countPonyBoxes(pageWin().document || document); } catch { ponyBoxes = 0; }
-    return { players: list, selfId: ownId, debug: { gameFound: Boolean(game), regions, knownCaptured: knownPonies.size, ponyBoxes, providers: allProviderMaps().length, tests: lastTestabilityCount, domCtx: lastDomContextCount, roots: lastRootsCount, deep: lastDeepVisited, disc: discoveredEntities.size, inj: lastInjectorCount, ek: entityKeys, pp: pageProbeCount(), ps: pageSeedCount() } };
+    return { players: list, selfId: ownId, debug: { gameFound: Boolean(game), regions, knownCaptured: knownPonies.size, ponyBoxes, providers: allProviderMaps().length, tests: lastTestabilityCount, domCtx: lastDomContextCount, roots: lastRootsCount, deep: lastDeepVisited, disc: discoveredEntities.size, inj: lastInjectorCount, ek: entityKeys, pp: pageProbeCount(), ps: pageSeedCount() }, clicked: clickedDto() };
   }
 
   function actionPosition(id) {
@@ -1793,6 +1996,7 @@
     switch (action) {
       case 'status': return actionStatus();
       case 'listPlayers': return actionList();
+      case 'clicked': return actionClicked();
       case 'position': {
         const id = typeof payload?.id === 'string' ? payload.id : '';
         if (!id || id.length > 80) return { found: false, target: null, self: null };
@@ -1896,6 +2100,7 @@
       releaseGameEvents();
       releaseMapProbe();
       releasePageProbe();
+      removeClickListener();
       try { pageWin().__hiraexportStopPoller?.(); } catch { /* ignore */ }
       rootLView = null;
       directRegions = [];
@@ -1910,6 +2115,7 @@
       delete globalThis.__hiraexportBridge;
     }
   };
+  installClickListener();
   installPageProbe();
   installMapProbe();
   tick();

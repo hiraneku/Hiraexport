@@ -46,6 +46,7 @@
       box-shadow: 0 12px 40px rgba(0,0,0,.55);
     }
     @media (min-width: 520px) { .panel { left: auto; width: 380px; } }
+    .panel.clicking > *:not(.head):not(#clickModeHint):not(#clickModeBtn) { display: none !important; }
     .head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
     .head strong { font-size: 16px; }
     h3 { font-size: 14px; margin: 14px 0 6px; }
@@ -112,10 +113,11 @@
         '<button class="btn" id="exportSelected" type="button">.ptc</button>' +
       '</div>' +
       '<input type="search" id="search" placeholder="Filter nama (opsional)…" aria-label="Filter nama player (opsional)">' +
-      '<button class="btn btn-ghost" id="refresh" type="button">↻ Refresh</button>' +
-      '<p class="hint">Pilih dari daftar — tidak perlu mengetik nama. Daftar diperbarui otomatis tiap 2 detik.</p>' +
-      '<ul id="playerList"></ul>' +
-      '<p class="hint" id="playerEmpty" hidden>Belum ada player terdeteksi. Berjalanlah ke area yang ramai, lalu Refresh.</p>' +
+      '<button class="btn btn-ghost" id="refresh" type="button">↻ Refresh</button> ' +
+      '<button class="btn btn-ghost" id="clickModeBtn" type="button">🎯 Klik player di game</button>' +
+      '<p class="hint" id="clickModeHint" hidden>Klik nama player di daftar game (atau karakter pony-nya di world). Panel menyusut supaya game terlihat; player terpilih otomatis.</p>' +
+      '<p class="hint">Klik playernya langsung di game — otomatis terdeteksi. Atau pilih dari dropdown. Daftar diperbarui otomatis tiap 2 detik.</p>' +
+      '<p class="hint" id="playerEmpty" hidden>Belum ada player terdeteksi. Aktifkan mode klik lalu klik playernya di game, atau ke area ramai lalu Refresh.</p>' +
 
       '<div id="trackCard" hidden>' +
         '<h3>Melacak: <span id="trackName">-</span> ' +
@@ -151,7 +153,7 @@
   const els = {
     fab: $('fab'), panel: $('panel'), close: $('close'), conn: $('conn'),
     bridgeHint: $('bridgeHint'), search: $('search'), refresh: $('refresh'),
-    playerList: $('playerList'), playerEmpty: $('playerEmpty'),
+    playerEmpty: $('playerEmpty'), clickModeBtn: $('clickModeBtn'), clickModeHint: $('clickModeHint'),
     playerSelect: $('playerSelect'), selectedActions: $('selectedActions'),
     selectedName: $('selectedName'), trackSelected: $('trackSelected'),
     exportSelected: $('exportSelected'),
@@ -174,6 +176,9 @@
   let pendingImport = null;
   let applyArmedUntil = 0;
   let open = false;
+  let clickMode = false;
+  let clickTimer = 0;
+  let lastClickAt = 0;
 
   function setStatus(text, kind) {
     els.status.textContent = text || '';
@@ -307,48 +312,63 @@
   }
 
   function renderPlayers() {
-    els.playerList.replaceChildren();
-    const q = els.search.value.trim().toLowerCase();
-    const visible = q ? players.filter((p) => p.name.toLowerCase().includes(q)) : players;
-    els.playerEmpty.hidden = visible.length > 0;
-    for (const player of visible) {
-      const li = document.createElement('li');
-      li.className = 'row-item' + (player.id === selectedId ? ' selected' : '');
-      li.addEventListener('click', () => selectPlayer(player.id));
-      const name = document.createElement('span');
-      name.className = 'pname';
-      name.textContent = player.name;
-      li.append(name);
-      if (player.isSelf) {
-        const badge = document.createElement('span');
-        badge.className = 'self';
-        badge.textContent = 'KAMU';
-        li.append(badge);
-      }
-      const isTracked = trackedId === player.id;
-      const trackBtn = makeButton(isTracked ? 'Stop' : 'Track', 'btn ' + (isTracked ? 'btn-danger' : 'btn-ghost'), () => {
-        if (isTracked) stopTracking();
-        else startTracking(player);
-      });
-      trackBtn.disabled = !settings.allowTracking && !isTracked;
-      li.append(trackBtn);
-      const exportBtn = makeButton('.ptc', 'btn', () => void exportPlayer(player.id));
-      exportBtn.disabled = !settings.allowExport;
-      exportBtn.title = 'Unduh skin player ini sebagai .ptc';
-      li.append(exportBtn);
-      els.playerList.append(li);
-    }
+    els.playerEmpty.hidden = players.length > 0 || Boolean(selectedId);
     syncPlayerSelect();
+  }
+
+  function applyClicked(dto) {
+    if (!dto || !dto.id) return;
+    if (!players.some((p) => p.id === dto.id)) {
+      players = [...players, {
+        id: dto.id,
+        name: dto.name || 'Pony',
+        isSelf: false,
+        x: dto.x ?? null,
+        y: dto.y ?? null,
+        precision: dto.precision || 'unknown'
+      }];
+    }
+    selectPlayer(dto.id);
+  }
+
+  async function pollClicked() {
+    try {
+      const r = await api.handle('clicked', {});
+      const c = r?.clicked;
+      if (c && c.at > lastClickAt) {
+        lastClickAt = c.at;
+        applyClicked(c);
+        setClickMode(false);
+        setStatus('Player terdeteksi dari klik: ' + (c.name || c.id), 'ok');
+      }
+    } catch { /* click polling is best-effort */ }
+  }
+
+  function setClickMode(on) {
+    clickMode = Boolean(on);
+    els.panel.classList.toggle('clicking', clickMode);
+    els.clickModeBtn.textContent = clickMode ? '🎯 Mode klik aktif — ketuk untuk batal' : '🎯 Klik player di game';
+    els.clickModeHint.hidden = !clickMode;
+    if (clickTimer) { clearInterval(clickTimer); clickTimer = 0; }
+    if (clickMode) {
+      clickTimer = setInterval(() => void pollClicked(), 600);
+      void pollClicked();
+    }
   }
 
   async function refreshPlayers() {
     try {
       const result = await api.handle('listPlayers', {});
       players = Array.isArray(result?.players) ? result.players : [];
+      const clicked = result?.clicked;
+      if (clicked && clicked.at > lastClickAt) {
+        lastClickAt = clicked.at;
+        applyClicked(clicked);
+      }
       setConn('terhubung', 'ok');
       els.bridgeHint.textContent = players.length
         ? `${players.length} player terdeteksi. Klik Track untuk mengikuti posisi, atau .ptc untuk mengunduh skin.`
-        : 'Terhubung, tetapi belum ada player. Berjalanlah ke area ramai lalu Refresh.' +
+        : 'Terhubung, tetapi belum ada player. Aktifkan mode klik lalu klik playernya di game, atau ke area ramai lalu Refresh.' +
           (result?.debug ? ` Debug: game=${result.debug.gameFound ? 'terdeteksi' : 'tidak ditemukan'}, regions=${result.debug.regions}, tertangkap=${result.debug.knownCaptured}, pony-box=${result.debug.ponyBoxes ?? 0}, prov=${result.debug.providers ?? 0}, tests=${result.debug.tests ?? 0}, dom=${result.debug.domCtx ?? 0}, roots=${result.debug.roots ?? 0}, deep=${result.debug.deep ?? 0}, disc=${result.debug.disc ?? 0}, inj=${result.debug.inj ?? 0}, ek=${result.debug.ek ?? ''}, pp=${result.debug.pp ?? -1}, ps=${result.debug.ps ?? -1}.` : '');
     } catch (err) {
       players = [];
@@ -543,6 +563,7 @@
     els.panel.hidden = !next;
     if (!next) {
       stopTracking(); // no polling at all while the panel is closed
+      setClickMode(false);
       return;
     }
     void loadSettings();
@@ -555,6 +576,7 @@
   });
   els.close.addEventListener('click', () => setOpen(false));
   els.refresh.addEventListener('click', () => void refreshPlayers());
+  els.clickModeBtn.addEventListener('click', () => setClickMode(!clickMode));
   els.playerSelect.addEventListener('change', () => selectPlayer(els.playerSelect.value || null));
   els.trackSelected.addEventListener('click', () => {
     const player = selectedPlayer();
