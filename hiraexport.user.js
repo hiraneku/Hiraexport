@@ -2883,7 +2883,7 @@
       '<button class="btn btn-ghost" id="clickModeBtn" type="button">🎯 Klik player di game</button>' +
       '<p class="hint" id="clickModeHint" hidden>Klik nama player di daftar game (atau karakter pony-nya di world). Panel menyusut supaya game terlihat; player terpilih otomatis.</p>' +
       '<p class="hint">Klik playernya langsung di game — otomatis terdeteksi, lalu Track/.ptc muncul di sini.</p>' +
-      '<p class="hint" id="playerEmpty" hidden>Belum ada player terdeteksi. Aktifkan mode klik lalu klik playernya di game, atau ke area ramai lalu Refresh.</p>' +
+      '<p class="hint" id="playerEmpty" hidden>Belum ada player terdeteksi. Aktifkan mode klik lalu klik playernya di dalam game.</p>' +
 
       '<div id="trackCard" hidden>' +
         '<h3>Melacak: <span id="trackName">-</span> ' +

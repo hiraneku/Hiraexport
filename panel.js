@@ -19,7 +19,7 @@
   const els = {
     connection: $('connectionStatus'),
     bridge: $('bridgeStatus'),
-    refresh: $('refreshPlayers'),
+    refresh: $('refreshStatus'),
     selectedActions: $('selectedActions'),
     selectedName: $('selectedName'),
     trackSelected: $('trackSelected'),
