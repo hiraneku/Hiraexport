@@ -349,7 +349,7 @@
       els.bridgeHint.textContent = players.length
         ? `${players.length} player terdeteksi. Klik Track untuk mengikuti posisi, atau .ptc untuk mengunduh skin.`
         : 'Terhubung, tetapi belum ada player. Berjalanlah ke area ramai lalu Refresh.' +
-          (result?.debug ? ` Debug: game=${result.debug.gameFound ? 'terdeteksi' : 'tidak ditemukan'}, regions=${result.debug.regions}, tertangkap=${result.debug.knownCaptured}.` : '');
+          (result?.debug ? ` Debug: game=${result.debug.gameFound ? 'terdeteksi' : 'tidak ditemukan'}, regions=${result.debug.regions}, tertangkap=${result.debug.knownCaptured}, pony-box=${result.debug.ponyBoxes ?? 0}.` : '');
     } catch (err) {
       players = [];
       setConn('menunggu…', '');

@@ -565,16 +565,37 @@
     return [];
   }
 
+  const gameRegionsCache = new WeakMap();
+
   function resolveRegions(gameLike) {
     if (!isObject(gameLike)) return [];
-    for (const key of ['map', 'regions', 'world', 'gameMap']) {
-      let value;
-      try { value = gameLike[key]; } catch { value = undefined; }
-      if (Array.isArray(value) && regionScore(value) > 0) return value;
-      const found = regionsOf(value);
-      if (found.length) return found;
+    const cached = gameRegionsCache.get(gameLike);
+    if (cached && regionScore(cached) > 0) return cached;
+    let found = regionsOf(gameLike);
+    if (!found.length) {
+      for (const key of ['map', 'regions', 'world', 'gameMap']) {
+        let value;
+        try { value = gameLike[key]; } catch { value = undefined; }
+        if (Array.isArray(value) && regionScore(value) > 0) { found = value; break; }
+        found = regionsOf(value);
+        if (found.length) break;
+      }
     }
-    return [];
+    if (!found.length) {
+      // Mangled property names: any direct property that is itself a
+      // map-like object holding a regions collection counts.
+      let props = [];
+      try { props = Object.values(Object.getOwnPropertyDescriptors(gameLike)).slice(0, 80); } catch { props = []; }
+      for (const prop of props) {
+        const value = prop?.value;
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          found = regionsOf(value);
+          if (found.length) break;
+        }
+      }
+    }
+    if (found.length) gameRegionsCache.set(gameLike, found);
+    return found;
   }
 
   function looksLikeGame(value) {
@@ -604,7 +625,6 @@
 
   function collectEntities() {
     const byId = new Map();
-    if (!game) return byId;
     for (const region of resolveRegions(game)) {
       if (byId.size >= MAX_ENTITIES) break;
       if (!Array.isArray(region.entities)) continue;
@@ -855,6 +875,8 @@
 
   let nextFullSearch = 0;
 
+  let nextDomScan = 0;
+
   function ngContextObjects() {
     const now = Date.now();
     if (now < nextDomScan) return [];
@@ -863,23 +885,30 @@
     const seen = new Set();
     let doc = null;
     try { doc = pageWin().document || document; } catch { doc = document; }
-    let els = [];
-    try { els = doc.querySelectorAll('*'); } catch { return out; }
-    let scanned = 0;
-    for (const el of els) {
-      if (++scanned > 5000 || out.length >= 800) break;
-      const ctx = el.__ngContext__;
-      if (!Array.isArray(ctx)) continue;
+    const pushEl = (el) => {
+      const ctx = el?.__ngContext__;
+      if (!Array.isArray(ctx)) return;
       for (const item of ctx) {
         if (item && typeof item === 'object' && !Array.isArray(item) && !seen.has(item)) {
           seen.add(item);
           out.push(item);
         }
       }
+    };
+    try {
+      for (const el of doc.querySelectorAll('app-root, canvas, pony-box, .pony-box')) pushEl(el);
+    } catch { /* prioritized scan is best-effort */ }
+    let els = [];
+    try { els = doc.querySelectorAll('*'); } catch { return out; }
+    let scanned = 0;
+    for (const el of els) {
+      if (++scanned > 8000 || out.length >= 2000) break;
+      pushEl(el);
     }
     return out;
   }
-  let nextDomScan = 0;
+
+
 
   function findGameFrom(seeds) {
     const exact = seeds.find((v) => v?.map && v?.playerCamera?.camera);
@@ -975,6 +1004,8 @@
     let regions = 0;
     try { players = collectEntities().size; } catch { players = 0; }
     try { regions = resolveRegions(game).length; } catch { regions = 0; }
+    let ponyBoxes = 0;
+    try { ponyBoxes = (pageWin().document || document).querySelectorAll('pony-box, .pony-box').length; } catch { ponyBoxes = 0; }
     return {
       ready: Boolean(game),
       specLoaded: Boolean(spec),
@@ -982,7 +1013,8 @@
       players,
       gameFound: Boolean(game),
       regions,
-      knownCaptured: knownPonies.size
+      knownCaptured: knownPonies.size,
+      ponyBoxes
     };
   }
 
@@ -994,7 +1026,9 @@
     list.sort((a, b) => (a.isSelf === b.isSelf ? a.name.localeCompare(b.name) : a.isSelf ? -1 : 1));
     let regions = 0;
     try { regions = resolveRegions(game).length; } catch { regions = 0; }
-    return { players: list, selfId: ownId, debug: { gameFound: Boolean(game), regions, knownCaptured: knownPonies.size } };
+    let ponyBoxes = 0;
+    try { ponyBoxes = (pageWin().document || document).querySelectorAll('pony-box, .pony-box').length; } catch { ponyBoxes = 0; }
+    return { players: list, selfId: ownId, debug: { gameFound: Boolean(game), regions, knownCaptured: knownPonies.size, ponyBoxes } };
   }
 
   function actionPosition(id) {
@@ -1817,7 +1851,7 @@
       els.bridgeHint.textContent = players.length
         ? `${players.length} player terdeteksi. Klik Track untuk mengikuti posisi, atau .ptc untuk mengunduh skin.`
         : 'Terhubung, tetapi belum ada player. Berjalanlah ke area ramai lalu Refresh.' +
-          (result?.debug ? ` Debug: game=${result.debug.gameFound ? 'terdeteksi' : 'tidak ditemukan'}, regions=${result.debug.regions}, tertangkap=${result.debug.knownCaptured}.` : '');
+          (result?.debug ? ` Debug: game=${result.debug.gameFound ? 'terdeteksi' : 'tidak ditemukan'}, regions=${result.debug.regions}, tertangkap=${result.debug.knownCaptured}, pony-box=${result.debug.ponyBoxes ?? 0}.` : '');
     } catch (err) {
       players = [];
       setConn('menunggu…', '');
