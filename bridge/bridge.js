@@ -1,0 +1,698 @@
+/*
+ * Hiraexport bridge — runs in the MAIN world of pony.town.
+ *
+ * Responsibilities (all data comes from the already-loaded game client;
+ * this file never asks the server for anything new):
+ *   - find the Angular game object and the map regions / entities in it
+ *   - capture each pony's look bytes when the game queues an appearance
+ *     update (some clients encrypt look bytes with a rotating XOR key;
+ *     the key/field names are recovered from the game's own bootstrap
+ *     script, fetched same-origin with credentials omitted)
+ *   - answer panel requests: status, player list, positions, .ptc
+ *     snapshots, and applying an imported look to the LOCAL player only
+ *
+ * Security notes:
+ *   - every message is validated (source, origin, type, UUID request id,
+ *     action allowlist, payload size) before it is touched
+ *   - the only network fetch is the same-origin bootstrap script, capped
+ *     at 12 MB with a timeout; no credentials, no third-party hosts
+ *   - hooks installed on game objects are restored on stop()
+ *   - positions are read on demand and never stored by this file
+ */
+(() => {
+  'use strict';
+  if (globalThis.__hiraexportBridge) return;
+
+  const ptc = globalThis.HiraexportPtc;
+  if (!ptc) return;
+
+  const REQUEST_TYPE = 'hiraexport:bridge-request';
+  const RESULT_TYPE = 'hiraexport:bridge-result';
+  const UUID_RE = /^[a-f0-9-]{36}$/;
+  const ACTIONS = ['status', 'listPlayers', 'snapshot', 'position', 'apply'];
+  const MAX_ENTITIES = 5000;
+  const MAX_SPEC_BYTES = 12000000;
+
+  let game = null;
+  let spec = null; // { encrypted, dataField, field, key }
+  let specUrl = '';
+  let specLoading = false;
+  let nextSpecTry = 0;
+
+  let looks = new WeakMap(); // pony -> decoded Uint8Array
+  const lookObjects = new WeakMap(); // pony -> original look object
+  // Ponies captured before the decryption spec is known are kept in a
+  // small capped Map (WeakMap is not iterable, and they must be retried
+  // once the spec arrives). Entries are removed as soon as they decode.
+  const rawLookObjects = new Map(); // pony -> look object awaiting spec
+  const MAX_RAW_LOOKS = 500;
+  function rememberRaw(pony, lookObj) {
+    if (rawLookObjects.has(pony)) rawLookObjects.delete(pony);
+    rawLookObjects.set(pony, lookObj);
+    while (rawLookObjects.size > MAX_RAW_LOOKS) {
+      rawLookObjects.delete(rawLookObjects.keys().next().value);
+    }
+  }
+  const sources = new Map(); // source object -> { method, field, restore }
+  let queueSource = null; // { source, method } used to apply our own look
+
+  let discovery = null;
+  let nextDiscovery = 0;
+  let timer = 0;
+  let stopped = false;
+  const regionFields = new WeakMap(); // map object -> property name holding regions
+
+  /* ---------------- small helpers ---------------- */
+
+  const isObject = (v) => Boolean(v) && typeof v === 'object';
+  const safeId = (v) => v?.j ?? v?.U ?? v?.id;
+  const idString = (v) => {
+    const id = safeId(v);
+    if (typeof id === 'number' && Number.isSafeInteger(id)) return String(id);
+    if (typeof id === 'string' && id.length > 0 && id.length < 80) return id;
+    return null;
+  };
+  const ponyName = (v) => ptc.sanitizeName(v?.B ?? v?.name ?? v?.displayName);
+
+  function xorWithKey(raw, key) {
+    const out = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) out[i] = raw[i] ^ ((key >>> ((i % 4) * 8)) & 255);
+    return out;
+  }
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const DEFAULT_PACE_MS = 450;
+  const MAX_PACE_MS = 1000;
+  function clampPaceMs(value) {
+    if (!Number.isFinite(value)) return DEFAULT_PACE_MS;
+    return Math.min(MAX_PACE_MS, Math.max(0, Math.round(value)));
+  }
+
+  function readToy(p) {
+    const extra = Array.isArray(p?.options) ? p.options.find((o) => o?.type === 0) : p?.options;
+    if (!extra || extra.type !== 0) return null;
+    const toy = extra.toy;
+    if (Number.isInteger(toy) && toy >= 0 && toy <= 65535) return { kind: 'id', value: toy };
+    const raw = ptc.bytesOf(toy);
+    if (raw && ptc.validLook(raw)) return { kind: 'custom', lookBase64: ptc.bytesToBase64(raw) };
+    return null;
+  }
+
+  /* ---------------- Angular / game discovery ---------------- */
+
+  function readRoots() {
+    const roots = [];
+    let testabilities = [];
+    try {
+      testabilities = window.getAllAngularTestabilities?.() || [];
+    } catch {
+      testabilities = [];
+    }
+    for (const test of testabilities) {
+      let injector = test?._destroyRef;
+      for (let hop = 0; injector && hop < 10; hop++, injector = injector.parent) {
+        if (injector.records instanceof Map) {
+          for (const row of injector.records.values()) {
+            if (row?.value && typeof row.value === 'object') roots.push(row.value);
+          }
+        }
+      }
+    }
+    return roots;
+  }
+
+  function isRegion(value) {
+    return Boolean(
+      value && typeof value === 'object' &&
+      Number.isSafeInteger(value.x) && Number.isSafeInteger(value.y) &&
+      ArrayBuffer.isView(value.tiles) && value.tiles.BYTES_PER_ELEMENT === 1 && value.tiles.length === 64
+    );
+  }
+
+  function isRegionCollection(value) {
+    return (
+      Array.isArray(value) && value.length > 0 && value.length <= 16384 &&
+      value.slice(0, 4).every(isRegion)
+    );
+  }
+
+  function regionsOf(map) {
+    if (!isObject(map)) return [];
+    const cached = regionFields.get(map);
+    if (cached) {
+      const value = Object.getOwnPropertyDescriptor(map, cached)?.value;
+      if (isRegionCollection(value)) return value;
+      regionFields.delete(map);
+    }
+    for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(map)).slice(0, 200)) {
+      if (isRegionCollection(descriptor.value)) {
+        regionFields.set(map, key);
+        return descriptor.value;
+      }
+    }
+    return [];
+  }
+
+  function collectEntities() {
+    const byId = new Map();
+    if (!game) return byId;
+    for (const region of regionsOf(game.map)) {
+      if (!Array.isArray(region.entities)) continue;
+      for (const entity of region.entities) {
+        if (byId.size >= MAX_ENTITIES) return byId;
+        const id = idString(entity);
+        if (!id || byId.has(id)) continue;
+        byId.set(id, { entity, region });
+      }
+    }
+    return byId;
+  }
+
+  function extractPosition(entity, region) {
+    const pairs = [['x', 'y'], ['px', 'py'], ['_x', '_y'], ['posX', 'posY'], ['worldX', 'worldY']];
+    for (const [kx, ky] of pairs) {
+      if (Number.isFinite(entity?.[kx]) && Number.isFinite(entity?.[ky])) {
+        return { x: entity[kx], y: entity[ky], precision: 'exact' };
+      }
+    }
+    const nestedKeys = ['pos', 'position', 'location', 'loc', 'coords', 'coordinate', 'world'];
+    for (const key of nestedKeys) {
+      const p = entity?.[key];
+      if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+        return { x: p.x, y: p.y, precision: 'exact' };
+      }
+    }
+    // One more level: any nested {x, y} object with sane magnitudes.
+    for (const value of Object.values(Object.getOwnPropertyDescriptors(entity || {}))) {
+      const child = value?.value;
+      if (
+        child && typeof child === 'object' && !ArrayBuffer.isView(child) &&
+        Number.isFinite(child.x) && Number.isFinite(child.y) &&
+        Math.abs(child.x) < 1e6 && Math.abs(child.y) < 1e6
+      ) {
+        return { x: child.x, y: child.y, precision: 'exact' };
+      }
+    }
+    if (region && Number.isSafeInteger(region.x) && Number.isSafeInteger(region.y)) {
+      return { x: region.x, y: region.y, precision: 'region' };
+    }
+    return null;
+  }
+
+  function findOwn(byId) {
+    const candidates = [
+      game?.C, game?.player, game?.self, game?.currentPlayer,
+      game?.localPlayer, game?.me, game?.ownPony
+    ];
+    const wanted = new Set([...byId.values()].map((entry) => entry.entity));
+    for (const candidate of candidates) {
+      if (candidate && wanted.has(candidate)) return candidate;
+    }
+    for (const candidate of candidates) {
+      if (candidate && idString(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  function entityDto(id, entry, ownId) {
+    const pos = extractPosition(entry.entity, entry.region);
+    return {
+      id,
+      name: ponyName(entry.entity),
+      isSelf: ownId !== null && id === ownId,
+      x: pos ? pos.x : null,
+      y: pos ? pos.y : null,
+      precision: pos ? pos.precision : 'unknown'
+    };
+  }
+
+  /* ---------------- look format (decryption) spec ---------------- */
+
+  function parseSpec(code) {
+    if (typeof code !== 'string' || code.length > MAX_SPEC_BYTES) return null;
+    const getter = /function\s+[\w$]+\s*\(\s*([\w$]+)\s*\)\s*\{\s*return\s+\1\.([\w$]+)\s*&&\s*\(\s*([\w$]+)\s*\(\s*\1\.([\w$]+)\s*\)\s*,\s*\1\.([\w$]+)\s*=\s*!1\s*\)\s*,\s*\1\.([\w$]+)\s*\}/.exec(code);
+    if (!getter) return null;
+    const [, , encryptedField, decryptName, dataField, , logicalField] = getter;
+    if (!encryptedField || !dataField || !logicalField || !decryptName) return null;
+    const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const decrypt = new RegExp(
+      'function\\s+' + escape(decryptName) + '\\s*\\(\\s*[\\w$]+\\s*\\)\\s*\\{\\s*return\\s+[\\w$]+\\s*\\(\\s*[\\w$]+\\s*,\\s*([\\w$]+)\\s*\\)\\s*\\}'
+    ).exec(code);
+    if (!decrypt) return null;
+    const token = decrypt[1];
+    let literal = null;
+    if (/^(0x[0-9a-fA-F]+|\d+)$/.test(token)) {
+      literal = token;
+    } else {
+      const assignment = new RegExp('[,;\\s{]' + escape(token) + '\\s*=\\s*(0x[0-9a-fA-F]+|\\d+)').exec(code);
+      literal = assignment ? assignment[1] : null;
+    }
+    const key = literal ? Number(literal) : 0;
+    if (!Number.isInteger(key) || key < 1 || key > 0xffffffff) return null;
+    return { encrypted: encryptedField, dataField, field: logicalField, key };
+  }
+
+  async function fetchSpec() {
+    if (specLoading || spec || Date.now() < nextSpecTry) return;
+    nextSpecTry = Date.now() + 15000;
+    let urlText = '';
+    for (const script of document.scripts || []) {
+      try {
+        const url = new URL(script.src, location.href);
+        if (
+          url.origin === location.origin &&
+          url.pathname.startsWith('/assets/scripts/') &&
+          /bootstrap-[\w-]+\.js$/.test(url.pathname)
+        ) {
+          urlText = url.href;
+          break;
+        }
+      } catch {
+        /* ignore malformed src */
+      }
+    }
+    if (!urlText || urlText === specUrl) return;
+    specLoading = true;
+    try {
+      // Same-origin only, no credentials, hard size + time caps.
+      const response = await fetch(urlText, {
+        credentials: 'omit',
+        cache: 'force-cache',
+        signal: AbortSignal.timeout(10000)
+      });
+      if (!response.ok) return;
+      const declared = Number(response.headers.get('content-length'));
+      if (Number.isFinite(declared) && declared > MAX_SPEC_BYTES) return;
+      const text = await response.text();
+      if (text.length > MAX_SPEC_BYTES) return;
+      const parsed = parseSpec(text);
+      if (parsed) {
+        spec = parsed;
+        specUrl = urlText;
+        // Anything captured before the spec was known can now be decoded.
+        for (const [pony, lookObj] of Array.from(rawLookObjects)) {
+          try { capture(pony, lookObj); } catch { /* ignore */ }
+        }
+      }
+    } catch {
+      /* offline / blocked — retry later */
+    } finally {
+      specLoading = false;
+    }
+  }
+
+  /* ---------------- look capture ---------------- */
+
+  function decodeLook(lookObj) {
+    if (!isObject(lookObj)) return null;
+    if (spec) {
+      // Reading the logical field first matters: the game's getter lazily
+      // decrypts the data field and flips the encrypted flag.
+      let logical = null;
+      try { logical = lookObj[spec.field]; } catch { logical = null; }
+      const logicalBytes = ptc.bytesOf(logical);
+      if (logicalBytes && ptc.validLook(logicalBytes)) return new Uint8Array(logicalBytes);
+      let rawField = null;
+      try { rawField = lookObj[spec.dataField]; } catch { rawField = null; }
+      const rawBytes = ptc.bytesOf(rawField);
+      if (!rawBytes) return null;
+      const encrypted = (() => { try { return lookObj[spec.encrypted] === true; } catch { return false; } })();
+      if (!encrypted) return ptc.validLook(rawBytes) ? new Uint8Array(rawBytes) : null;
+      const plain = xorWithKey(rawBytes, spec.key);
+      return ptc.validLook(plain) ? plain : null;
+    }
+    // Spec not known yet: keep any plausible plain look; undecodable
+    // objects are retried once the spec arrives.
+    for (const descriptor of Object.values(Object.getOwnPropertyDescriptors(lookObj)).slice(0, 60)) {
+      const raw = ptc.bytesOf(descriptor.value);
+      if (raw && ptc.validLook(raw)) return new Uint8Array(raw);
+    }
+    return null;
+  }
+
+  function capture(pony, lookObj) {
+    if (!isObject(pony) || !isObject(lookObj)) return;
+    lookObjects.set(pony, lookObj);
+    const decoded = decodeLook(lookObj);
+    if (decoded) {
+      looks.set(pony, decoded);
+      rawLookObjects.delete(pony);
+    } else {
+      rememberRaw(pony, lookObj);
+    }
+  }
+
+  function attach(source) {
+    if (!isObject(source) || sources.has(source)) return;
+    const proto = Object.getPrototypeOf(source);
+    if (!proto) return;
+    for (const key of Object.getOwnPropertyNames(proto)) {
+      if (key === 'constructor') continue;
+      const descriptor = Object.getOwnPropertyDescriptor(proto, key);
+      const original = descriptor?.value;
+      if (typeof original !== 'function') continue;
+      const match = Function.prototype.toString.call(original)
+        .match(/this\.([\w$]+)\.push\(\{\s*pony\s*:\s*[\w$]+,\s*look\s*:\s*[\w$]+\s*\}\)/);
+      if (!match || !Array.isArray(source[match[1]])) continue;
+      const own = Object.getOwnPropertyDescriptor(source, key);
+      const invoke = own?.value || original;
+      if (typeof invoke !== 'function') continue;
+      const field = match[1];
+      const wrapped = function (pony, look) {
+        try { capture(pony, look); } catch { /* never break the game */ }
+        return Reflect.apply(invoke, this, arguments);
+      };
+      try {
+        Object.defineProperty(source, key, { configurable: true, writable: true, value: wrapped });
+      } catch {
+        continue;
+      }
+      sources.set(source, {
+        method: key,
+        field,
+        restore() {
+          try {
+            if (source[key] === wrapped) {
+              if (own) Object.defineProperty(source, key, own);
+              else delete source[key];
+            }
+          } catch { /* ignore */ }
+          if (queueSource && queueSource.source === source) queueSource = null;
+        }
+      });
+      queueSource = { source, method: key, field };
+      if (discovery) discovery.found.add(source);
+      return;
+    }
+  }
+
+  function discover() {
+    const roots = readRoots();
+    const current = roots.find((v) => v?.map && v?.playerCamera?.camera);
+    if (current !== game) {
+      for (const info of sources.values()) info.restore();
+      sources.clear();
+      queueSource = null;
+      game = current || null;
+      discovery = null;
+    }
+    if (!game) return;
+    discovery ||= { queue: [[game, 0]], index: 0, seen: new WeakSet(), found: new Set() };
+    const began = performance.now();
+    for (
+      let count = 0;
+      count < 300 && discovery.index < discovery.queue.length && discovery.index < 12000 &&
+      performance.now() - began < 3;
+      count++
+    ) {
+      const [value, depth] = discovery.queue[discovery.index++];
+      if (
+        !value || typeof value !== 'object' || discovery.seen.has(value) ||
+        value instanceof Node || ArrayBuffer.isView(value) || value instanceof ArrayBuffer ||
+        value instanceof Map || value instanceof Set
+      ) continue;
+      discovery.seen.add(value);
+      if (!Array.isArray(value)) {
+        try { attach(value); } catch { /* ignore */ }
+      }
+      if (depth >= 5 || sources.has(value)) continue;
+      for (const item of Object.values(Object.getOwnPropertyDescriptors(value)).slice(0, 160)) {
+        const child = item.value;
+        if (child && typeof child === 'object' && discovery.queue.length < 12000) {
+          discovery.queue.push([child, depth + 1]);
+        }
+      }
+    }
+    if (discovery.found.size || discovery.index >= discovery.queue.length || discovery.index >= 12000) {
+      for (const [source, info] of sources) {
+        if (!discovery.found.has(source)) {
+          info.restore();
+          sources.delete(source);
+        }
+      }
+      discovery = null;
+      nextDiscovery = Date.now() + (sources.size ? 10000 : 1500);
+    }
+  }
+
+  function scanQueues() {
+    for (const [source, info] of sources) {
+      const refs = source[ind];
+      if (Array.isArray(refs)) {
+        for (const ref of refs.slice(0, 2000)) {
+          try { capture(ref?.pony, ref?.look); } catch { /* ignore */ }
+        }
+      }
+    }
+  }
+
+  /* ---------------- panel actions ---------------- */
+
+  function actionStatus() {
+    let players = 0;
+    try { players = collectEntities().size; } catch { players = 0; }
+    return {
+      ready: Boolean(game),
+      specLoaded: Boolean(spec),
+      capturing: sources.size > 0,
+      players
+    };
+  }
+
+  function actionList() {
+    const byId = collectEntities();
+    const own = findOwn(byId);
+    const ownId = own ? idString(own) : null;
+    const list = [...byId.entries()].map(([id, entry]) => entityDto(id, entry, ownId));
+    list.sort((a, b) => (a.isSelf === b.isSelf ? a.name.localeCompare(b.name) : a.isSelf ? -1 : 1));
+    return { players: list, selfId: ownId };
+  }
+
+  function actionPosition(id) {
+    const byId = collectEntities();
+    const own = findOwn(byId);
+    const ownId = own ? idString(own) : null;
+    const entry = byId.get(id);
+    const target = entry ? entityDto(id, entry, ownId) : null;
+    let self = null;
+    if (ownId && byId.has(ownId)) self = entityDto(ownId, byId.get(ownId), ownId);
+    return { found: Boolean(target), target, self };
+  }
+
+  function actionSnapshot(id) {
+    scanQueues();
+    const byId = collectEntities();
+    const entry = byId.get(id);
+    if (!entry) return { ready: false, reason: 'not-found' };
+    let look = looks.get(entry.entity);
+    if (!look && rawLookObjects.has(entry.entity)) {
+      capture(entry.entity, rawLookObjects.get(entry.entity));
+      look = looks.get(entry.entity);
+    }
+    if (!look) return { ready: false, reason: 'look-not-captured', name: ponyName(entry.entity) };
+    return {
+      ready: true,
+      name: ponyName(entry.entity),
+      lookBase64: ptc.bytesToBase64(look),
+      toy: readToy(entry.entity)
+    };
+  }
+
+  function decodeToyDto(toy) {
+    if (toy === null || toy === undefined) return null;
+    if (typeof toy !== 'object') throw new Error('bad-toy');
+    if (toy.kind === 'id' && Number.isInteger(toy.value) && toy.value >= 0 && toy.value <= 65535) {
+      return { kind: 'id', value: toy.value };
+    }
+    if (toy.kind === 'custom' && typeof toy.lookBase64 === 'string') {
+      const look = ptc.base64ToBytes(toy.lookBase64);
+      if (!ptc.validLook(look)) throw new Error('bad-toy');
+      return { kind: 'custom', look };
+    }
+    throw new Error('bad-toy');
+  }
+
+  function applyToy(own, toy) {
+    if (!toy) return false;
+    try {
+      const extra = Array.isArray(own.options) ? own.options.find((o) => o?.type === 0) : own.options;
+      if (!extra || extra.type !== 0) return false;
+      extra.toy = toy.kind === 'id' ? toy.value : new Uint8Array(toy.look);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function buildLookObject(plain) {
+    // Fresh look object shaped like the ones the game itself builds.
+    const obj = {};
+    if (!spec) {
+      obj.look = new Uint8Array(plain);
+      return obj;
+    }
+    const wasEncrypted = true; // fresh objects built by the game start encrypted
+    obj[spec.dataField] = wasEncrypted ? xorWithKey(plain, spec.key) : new Uint8Array(plain);
+    obj[spec.encrypted] = wasEncrypted;
+    try {
+      Object.defineProperty(obj, spec.field, {
+        configurable: true, writable: true, enumerable: true,
+        value: new Uint8Array(plain)
+      });
+    } catch { /* logical field read will go through the lazy path instead */ }
+    return obj;
+  }
+
+  function mutateLookObject(lookObj, plain) {
+    if (!spec) return false;
+    try {
+      const wasEncrypted = (() => { try { return lookObj[spec.encrypted] === true; } catch { return false; } })();
+      lookObj[spec.dataField] = wasEncrypted ? xorWithKey(plain, spec.key) : new Uint8Array(plain);
+      lookObj[spec.encrypted] = wasEncrypted;
+      try {
+        Object.defineProperty(lookObj, spec.field, {
+          configurable: true, writable: true, enumerable: true,
+          value: new Uint8Array(plain)
+        });
+      } catch {
+        try { lookObj[spec.field] = new Uint8Array(plain); } catch { /* ignore */ }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function actionApply(payload) {
+    if (!payload || typeof payload.lookBase64 !== 'string' || payload.lookBase64.length > 90000) {
+      return { ok: false, error: 'bad-payload' };
+    }
+    let plain;
+    try {
+      plain = ptc.base64ToBytes(payload.lookBase64);
+    } catch {
+      return { ok: false, error: 'bad-look' };
+    }
+    if (!ptc.validLook(plain)) return { ok: false, error: 'bad-look' };
+    let toy;
+    try {
+      toy = decodeToyDto(payload.toy ?? null);
+    } catch {
+      return { ok: false, error: 'bad-toy' };
+    }
+
+    // Technical pacing between stages (paceMs): applying in one burst can
+    // make the client hitch while it processes the appearance change, so
+    // each stage is separated by a fixed pause. This is a stability
+    // measure only -- fixed interval, same every run, no variation.
+    const paceMs = clampPaceMs(payload.paceMs);
+    const pace = () => (paceMs > 0 ? sleep(paceMs) : Promise.resolve());
+
+    await pace(); // stage boundary: validation done
+    if (!game) return { ok: false, error: 'game-not-ready' };
+    scanQueues();
+    const byId = collectEntities();
+    const own = findOwn(byId);
+    if (!own) return { ok: false, error: 'own-player-not-found' };
+
+    await pace(); // stage boundary: local player located
+    const existing = lookObjects.get(own);
+    let prepared = null;
+    let mutated = false;
+    if (existing && spec) {
+      mutated = mutateLookObject(existing, plain);
+      if (mutated) prepared = existing;
+    }
+    if (!prepared) prepared = buildLookObject(plain);
+
+    await pace(); // stage boundary: look object prepared
+    let via = null;
+    if (queueSource && typeof queueSource.source?.[queueSource.method] === 'function') {
+      try {
+        Reflect.apply(queueSource.source[queueSource.method], queueSource.source, [own, prepared]);
+        via = 'queue';
+      } catch {
+        via = null;
+      }
+    }
+    if (!via && mutated) via = 'mutate';
+    if (!via) return { ok: false, error: 'apply-unavailable', toyApplied: false };
+
+    await pace(); // stage boundary: appearance queued, let the client process it
+    looks.set(own, new Uint8Array(plain));
+    const toyApplied = applyToy(own, toy);
+
+    await pace(); // stage boundary: toy applied, let the client render before the panel refreshes
+    return { ok: true, via, toyApplied, paceMs };
+  }
+
+  /* ---------------- message validation / dispatch ---------------- */
+
+  async function dispatch(action, payload) {
+    switch (action) {
+      case 'status': return actionStatus();
+      case 'listPlayers': return actionList();
+      case 'position': {
+        const id = typeof payload?.id === 'string' ? payload.id : '';
+        if (!id || id.length > 80) return { found: false, target: null, self: null };
+        return actionPosition(id);
+      }
+      case 'snapshot': {
+        const id = typeof payload?.id === 'string' ? payload.id : '';
+        if (!id || id.length > 80) return { ready: false, reason: 'bad-id' };
+        return actionSnapshot(id);
+      }
+      case 'apply': return actionApply(payload);
+      default: return { ok: false, error: 'unknown-action' };
+    }
+  }
+
+  async function receive(event) {
+    const data = event.data;
+    if (
+      event.source !== window ||
+      event.origin !== location.origin ||
+      !data || data.type !== REQUEST_TYPE ||
+      !ACTIONS.includes(data.action) ||
+      typeof data.requestId !== 'string' || !UUID_RE.test(data.requestId)
+    ) return;
+    let result;
+    try {
+      result = await dispatch(data.action, data.payload || {});
+    } catch {
+      result = { ok: false, error: 'bridge-error' };
+    }
+    try {
+      window.postMessage({ type: RESULT_TYPE, requestId: data.requestId, result }, location.origin);
+    } catch { /* page torn down */ }
+  }
+
+  /* ---------------- main loop ---------------- */
+
+  function tick() {
+    if (stopped) return;
+    try {
+      if (!spec) void fetchSpec();
+      if (discovery || Date.now() >= nextDiscovery) discover();
+      if (!document.hidden) scanQueues();
+    } catch { /* never break the game */ }
+    timer = setTimeout(tick, discovery || !sources.size ? 80 : 350);
+  }
+
+  addEventListener('message', receive);
+  globalThis.__hiraexportBridge = {
+    version: '0.1.0',
+    stop() {
+      stopped = true;
+      clearTimeout(timer);
+      removeEventListener('message', receive);
+      for (const info of sources.values()) info.restore();
+      sources.clear();
+      queueSource = null;
+      looks = new WeakMap();
+      rawLookObjects.clear();
+      delete globalThis.__hiraexportBridge;
+    }
+  };
+  tick();
+})();

@@ -1,0 +1,52 @@
+{
+  "manifest_version": 3,
+  "name": "Hiraexport — Pony Town .ptc Exporter",
+  "short_name": "Hiraexport",
+  "version": "0.1.0",
+  "description": "Export skin karakter Pony Town lain sebagai file .ptc, import/terapkan ke karakter sendiri, dan lacak posisi player terpilih secara real-time. 100% offline, tanpa server.",
+  "minimum_chrome_version": "120",
+  "permissions": [
+    "sidePanel",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://pony.town/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "side_panel": {
+    "default_path": "panel.html"
+  },
+  "action": {
+    "default_title": "Hiraexport",
+    "default_icon": {
+      "16": "assets/icons/icon16.png",
+      "32": "assets/icons/icon32.png",
+      "48": "assets/icons/icon48.png",
+      "128": "assets/icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "assets/icons/icon16.png",
+    "32": "assets/icons/icon32.png",
+    "48": "assets/icons/icon48.png",
+    "128": "assets/icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://pony.town/*"],
+      "js": ["shared/ptc.js", "bridge/bridge.js"],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["https://pony.town/*"],
+      "js": ["shared/ptc.js", "shared/geo.js", "content/content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'"
+  }
+}

@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hiraexport</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="logo" aria-hidden="true">H</div>
+    <div>
+      <h1>Hiraexport</h1>
+      <p class="subtitle">Export &amp; import skin .ptc Pony Town</p>
+    </div>
+  </header>
+
+  <section class="card" aria-label="Status koneksi">
+    <div class="row between">
+      <span class="label">Koneksi</span>
+      <span id="connectionStatus" class="pill pill-warn">memeriksa…</span>
+    </div>
+    <p id="bridgeStatus" class="hint">Buka tab https://pony.town/ lalu klik ikon extension untuk membuka panel ini.</p>
+  </section>
+
+  <section class="card" aria-label="Tracking player">
+    <div class="row between">
+      <h2>Player di world</h2>
+      <button id="refreshPlayers" type="button" class="btn btn-ghost btn-sm">↻ Refresh</button>
+    </div>
+    <input id="playerSearch" type="search" placeholder="Cari nama player…" aria-label="Cari nama player">
+    <p class="hint">Klik <strong>Track</strong> untuk mengikuti posisi satu player secara real-time (hanya data yang memang sudah dimuat client gamenya di layar kamu). Klik <strong>.ptc</strong> untuk mengunduh skinnya.</p>
+    <ul id="playerList" class="player-list"></ul>
+    <p id="playerListEmpty" class="hint" hidden>Belum ada player terdeteksi. Berjalanlah ke area yang ramai, lalu Refresh.</p>
+  </section>
+
+  <section class="card" id="trackingCard" aria-label="Posisi player yang dilacak" hidden>
+    <div class="row between">
+      <h2>Melacak: <span id="trackName">-</span></h2>
+      <button id="stopTracking" type="button" class="btn btn-danger btn-sm">Stop</button>
+    </div>
+    <dl class="tracking-info">
+      <div><dt>Posisi</dt><dd id="trackPosition">-</dd></div>
+      <div><dt>Jarak dari kamu</dt><dd id="trackDistance">-</dd></div>
+      <div><dt>Arah</dt><dd id="trackDirection">-</dd></div>
+      <div><dt>Terakhir diperbarui</dt><dd id="trackUpdated">-</dd></div>
+    </dl>
+    <p class="hint">Posisi hanya ditampilkan di panel ini selama tracking aktif. Tidak pernah disimpan, dicatat historinya, atau dikirim ke mana pun.</p>
+  </section>
+
+  <section class="card" aria-label="Import file ptc">
+    <h2>Import .ptc ke karakterku</h2>
+    <p class="hint">Pilih file <code>.ptc</code> hasil export, periksa preview-nya, lalu terapkan ke karakter <em>kamu sendiri</em> yang sedang ada di world.</p>
+    <input id="ptcFile" type="file" accept=".ptc,text/plain" aria-label="File .ptc">
+    <div id="importPreview" class="preview" hidden>
+      <p><strong id="importName">-</strong></p>
+      <p class="hint" id="importMeta">-</p>
+    </div>
+    <button id="applyImport" type="button" class="btn btn-primary" disabled>Terapkan ke karakterku</button>
+    <p class="hint">Penerapan bekerja di dalam world. Untuk membuatnya permanen di slot karakter, simpan kembali dari editor karakter Pony Town bila hasilnya sudah sesuai.</p>
+  </section>
+
+  <section class="card" aria-label="Library lokal">
+    <div class="row between">
+      <h2>Library lokal</h2>
+      <button id="clearLibrary" type="button" class="btn btn-ghost btn-sm">Bersihkan</button>
+    </div>
+    <p class="hint">File .ptc yang pernah kamu export/import, tersimpan hanya di browser ini (maks. 20 item).</p>
+    <ul id="libraryList" class="library-list"></ul>
+    <p id="libraryEmpty" class="hint">Library masih kosong.</p>
+  </section>
+
+  <section class="card" aria-label="Pengaturan keamanan">
+    <h2>Keamanan &amp; privasi</h2>
+    <label class="toggle"><input type="checkbox" id="settingExport" checked> Izinkan export .ptc dari player lain</label>
+    <label class="toggle"><input type="checkbox" id="settingApply" checked> Izinkan import / menerapkan .ptc ke karakterku</label>
+    <label class="toggle"><input type="checkbox" id="settingTracking" checked> Izinkan tracking posisi (hanya saat aku klik Track)</label>
+    <label class="toggle pace-label">Jeda antar tahap penerapan .ptc
+      <select id="settingPace" aria-label="Jeda antar tahap penerapan">
+        <option value="0">Instan (0 ms)</option>
+        <option value="450">Normal (450 ms)</option>
+        <option value="900">Lambat (900 ms)</option>
+      </select>
+    </label>
+    <p class="hint">Jeda ini murni teknis untuk mengurangi tersendat (lag) client saat skin diterapkan bertahap — bukan jaminan anti-ban dan tidak membuat penerapan terlihat manual.</p>
+    <ul class="security-list">
+      <li>Tidak ada server, tidak ada akun, tidak ada network keluar — extension ini 100% offline.</li>
+      <li>Posisi player tidak pernah disimpan atau dicatat historinya.</li>
+      <li>Penerapan .ptc berjalan bertahap dengan jeda tetap antar tahap (bisa Instan/Normal/Lambat) agar client tidak tersendat.</li>
+      <li>Permission hanya untuk <code>pony.town</code> + penyimpanan lokal.</li>
+      <li><strong>Catatan:</strong> Pony Town membatasi script pihak ketiga. Mode export bersifat read-only, tetapi tidak ada yang bisa menjamin 100% bebas risiko akun — gunakan dengan bijak dan tanggung risiko sendiri.</li>
+    </ul>
+  </section>
+
+  <p id="statusMessage" class="status-message" role="status" aria-live="polite"></p>
+
+  <script src="shared/ptc.js"></script>
+  <script src="shared/geo.js"></script>
+  <script src="panel.js"></script>
+</body>
+</html>
