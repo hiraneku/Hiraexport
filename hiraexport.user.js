@@ -1,0 +1,1790 @@
+// ==UserScript==
+// @name         Hiraexport — Pony Town .ptc (userscript edition)
+// @namespace    hiraexport
+// @version      0.1.0
+// @description  Export/import skin .ptc Pony Town, tracking posisi player, panel melayang di dalam game. Edisi userscript untuk browser yang tidak mendukung extension Chrome (mis. Chrome Android): pasang lewat Tampermonkey/Violentmonkey, lalu buka pony.town.
+// @author       Hiraexport contributors
+// @match        https://pony.town/*
+// @grant        unsafeWindow
+// @run-at       document-start
+// @noframes
+// ==/UserScript==
+
+/* ---- chrome.* shim for userscript sandbox (localStorage-backed) ---- */
+(() => {
+  if (globalThis.chrome?.storage?.local) return;
+  const KEY = 'hiraexport.userscript.storage.v1';
+  const readAll = () => { try { return JSON.parse(localStorage.getItem(KEY) || '{}'); } catch { return {}; } };
+  const writeAll = (obj) => { try { localStorage.setItem(KEY, JSON.stringify(obj)); } catch { /* full/blocked: keep in-memory only */ } };
+  const listeners = [];
+  globalThis.chrome = {
+    runtime: { id: 'hiraexport-userscript', onMessage: { addListener() {} } },
+    storage: {
+      local: {
+        get(defaults, callback) {
+          const all = readAll();
+          const result = {};
+          for (const k of Object.keys(defaults || {})) result[k] = k in all ? all[k] : defaults[k];
+          if (typeof callback === 'function') callback(result);
+          return Promise.resolve(result);
+        },
+        set(items, callback) {
+          const all = readAll();
+          Object.assign(all, items || {});
+          writeAll(all);
+          const changes = {};
+          for (const k of Object.keys(items || {})) changes[k] = { newValue: items[k] };
+          for (const fn of listeners) { try { fn(changes, 'local'); } catch { /* ignore */ } }
+          if (typeof callback === 'function') callback();
+          return Promise.resolve();
+        }
+      },
+      onChanged: { addListener(fn) { listeners.push(fn); } }
+    }
+  };
+})();
+
+/* ================= shared/ptc.js ================= */
+/*
+ * Hiraexport .ptc codec.
+ *
+ * File format (compatible with the .ptc container used by the Pony Town
+ * community tools so files can be imported by copytown.lol as well):
+ *
+ *   bytes 0..3   magic, little-endian u32 2786829884 (60,166,27,166)
+ *   byte  4      container version (4)
+ *   byte  5      look version (look[0] >>> 2, currently 25/26/27)
+ *   varint+1     literal 1 (header field length used by the format)
+ *   byte         flags (bit 4 = a numeric toy id follows the look)
+ *   data         character name (UTF-8)
+ *   data         look bytes
+ *   [u16 LE]     numeric toy id, only when flags bit 4 is set
+ *   [trailer]    otherwise, optionally: "CTTOY001" + u32 LE length + JSON
+ *                describing a custom (plush) toy look.
+ *
+ * `data` and the header field are bias-varints: the stored value is
+ * (length + 1) encoded as a little-endian base-128 varint.
+ *
+ * Everything here is defensive: sizes are capped, the look version and
+ * look header must agree, trailing garbage is rejected, and names are
+ * sanitized against control / bidi-override characters.
+ */
+(() => {
+  'use strict';
+
+  const MAGIC = [60, 166, 27, 166];
+  const CONTAINER_VERSION = 4;
+  const LOOK_VERSIONS = [25, 26, 27];
+  const FLAG_NUMERIC_TOY = 16;
+  const MAX_LOOK_BYTES = 65535;
+  const MAX_PTC_BYTES = 180000; // decoded size cap
+  const MAX_PTC_TEXT = 220000; // base64 text cap
+  const MAX_NAME_CHARS = 160;
+  const TOY_TRAILER_MAGIC = 'CTTOY001';
+  const TOY_SCHEMAS = ['copy-town-toys', 'hiraexport-toys'];
+  const utf8 = new TextEncoder();
+  const utf8Strict = new TextDecoder('utf-8', { fatal: true });
+
+  function bytesOf(value) {
+    if (!value || !ArrayBuffer.isView(value) || value.BYTES_PER_ELEMENT !== 1) return null;
+    if (value.byteLength === 0 || value.byteLength > MAX_LOOK_BYTES) return null;
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+
+  function lookVersion(look) {
+    const raw = bytesOf(look);
+    return raw ? raw[0] >>> 2 : -1;
+  }
+
+  function validLook(look) {
+    const raw = bytesOf(look);
+    return Boolean(raw && raw.length >= 2 && LOOK_VERSIONS.includes(raw[0] >>> 2));
+  }
+
+  function sanitizeName(value) {
+    const cleaned = (typeof value === 'string' ? value : '')
+      .normalize('NFC')
+      // Strip C0/C1 controls, zero-width and bidi-override/format characters.
+      .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, '')
+      .trim()
+      .slice(0, MAX_NAME_CHARS);
+    return cleaned || 'Pony';
+  }
+
+  function safeFilename(value) {
+    const base = sanitizeName(value)
+      .replace(/[<>:\"/\\|?*\u0000-\u001f\u007f]/g, '_')
+      .replace(/[. ]+$/g, '')
+      .slice(0, 72);
+    return 'hiraexport-' + (base || 'Pony') + '.ptc';
+  }
+
+  function bytesToBase64(value) {
+    const raw = bytesOf(value) || (value instanceof Uint8Array ? value : null);
+    if (!raw) throw new Error('ptc: not bytes');
+    if (typeof Buffer !== 'undefined') return Buffer.from(raw).toString('base64');
+    let binary = '';
+    const CHUNK = 0x8000;
+    for (let i = 0; i < raw.length; i += CHUNK) {
+      binary += String.fromCharCode.apply(null, raw.subarray(i, i + CHUNK));
+    }
+    return btoa(binary);
+  }
+
+  function base64ToBytes(text) {
+    if (
+      typeof text !== 'string' ||
+      text.length === 0 ||
+      text.length > MAX_PTC_TEXT ||
+      text.length % 4 !== 0 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(text)
+    ) {
+      throw new Error('ptc: invalid base64');
+    }
+    let binary;
+    if (typeof Buffer !== 'undefined') {
+      const buf = Buffer.from(text, 'base64');
+      // Buffer is lenient; re-encode to verify canonical input.
+      if (buf.toString('base64') !== text) throw new Error('ptc: non-canonical base64');
+      return new Uint8Array(buf);
+    }
+    binary = atob(text);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+    return out;
+  }
+
+  function normalizeToy(toy) {
+    if (toy === null || toy === undefined) return null;
+    if (Number.isInteger(toy) && toy >= 0 && toy <= 65535) return { kind: 'id', value: toy };
+    const raw = bytesOf(toy);
+    if (raw && validLook(raw)) return { kind: 'custom', look: new Uint8Array(raw) };
+    throw new Error('ptc: invalid toy');
+  }
+
+  function encodePtc(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') throw new Error('ptc: invalid snapshot');
+    const lookRaw = bytesOf(snapshot.look);
+    if (!validLook(lookRaw)) throw new Error('ptc: invalid look');
+    const toy = normalizeToy(snapshot.toy);
+    const nameBytes = utf8.encode(sanitizeName(snapshot.name));
+    const out = [];
+    const u8 = (v) => out.push(v & 255);
+    const u16le = (v) => { u8(v); u8(v >>> 8); };
+    const u32le = (v) => { u16le(v); u16le(v >>> 16); };
+    const raw = (arr) => { for (const b of arr) u8(b); };
+    // Bias-varint: stores (length + 1).
+    const writeLength = (len) => {
+      let v = len + 1;
+      while (v >= 128) { u8((v & 127) | 128); v >>>= 7; }
+      u8(v);
+    };
+    const writeData = (arr) => { writeLength(arr.length); raw(arr); };
+
+    u32le(2786829884);
+    u8(CONTAINER_VERSION);
+    u8(lookRaw[0] >>> 2);
+    writeLength(1);
+    u8(toy && toy.kind === 'id' ? FLAG_NUMERIC_TOY : 0);
+    writeData(nameBytes);
+    writeData(lookRaw);
+    if (toy && toy.kind === 'id') {
+      u16le(toy.value);
+    } else if (toy && toy.kind === 'custom') {
+      const trailer = utf8.encode(JSON.stringify({
+        schema: 'hiraexport-toys',
+        version: 1,
+        characters: [{
+          index: 0,
+          toy: {
+            kind: 'custom',
+            codec: 'pony-town-plush',
+            lookVersion: lookRaw[0] >>> 2,
+            lookBase64: bytesToBase64(toy.look)
+          }
+        }]
+      }));
+      raw(utf8.encode(TOY_TRAILER_MAGIC));
+      u32le(trailer.length);
+      raw(trailer);
+    }
+    const bytes = Uint8Array.from(out);
+    if (bytes.length > MAX_PTC_BYTES) throw new Error('ptc: too large');
+    return bytesToBase64(bytes);
+  }
+
+  function decodePtc(text) {
+    if (typeof text !== 'string') throw new Error('ptc: invalid text');
+    const trimmed = text.replace(/\s+/g, '');
+    if (trimmed.length === 0 || trimmed.length > MAX_PTC_TEXT) throw new Error('ptc: size limit');
+    const bytes = base64ToBytes(trimmed);
+    if (bytes.length < 12 || bytes.length > MAX_PTC_BYTES) throw new Error('ptc: size limit');
+
+    let pos = 0;
+    const fail = (code) => { throw new Error('ptc: ' + code); };
+    const need = (n) => { if (pos + n > bytes.length) fail('truncated'); };
+    const u8 = () => { need(1); return bytes[pos++]; };
+    const u16le = () => { need(2); const v = bytes[pos] | (bytes[pos + 1] << 8); pos += 2; return v; };
+    const u32le = () => {
+      need(4);
+      const v = (bytes[pos] | (bytes[pos + 1] << 8) | (bytes[pos + 2] << 16) | (bytes[pos + 3] * 16777216)) >>> 0;
+      pos += 4;
+      return v;
+    };
+    const readLength = () => {
+      let result = 0;
+      let shift = 0;
+      for (let i = 0; i < 5; i++) {
+        const byte = u8();
+        result |= (byte & 127) << shift;
+        if ((byte & 128) === 0) {
+          if (result < 1) fail('bad-length');
+          return result - 1;
+        }
+        shift += 7;
+        if (shift > 28) fail('bad-length');
+      }
+      fail('bad-length');
+    };
+    const readData = (max) => {
+      const len = readLength();
+      if (len > max) fail('size limit');
+      need(len);
+      const slice = bytes.slice(pos, pos + len);
+      pos += len;
+      return slice;
+    };
+
+    const magic = u32le();
+    if (
+      bytes[0] !== MAGIC[0] || bytes[1] !== MAGIC[1] ||
+      bytes[2] !== MAGIC[2] || bytes[3] !== MAGIC[3] || magic !== 2786829884
+    ) fail('bad-magic');
+    if (u8() !== CONTAINER_VERSION) fail('unsupported-container');
+    const version = u8();
+    if (!LOOK_VERSIONS.includes(version)) fail('unsupported-look-version');
+    if (readLength() !== 1) fail('unsupported-header');
+    const flags = u8();
+    if (flags !== 0 && flags !== FLAG_NUMERIC_TOY) fail('unsupported-flags');
+
+    let name;
+    try {
+      name = sanitizeName(utf8Strict.decode(readData(1024)));
+    } catch {
+      fail('bad-name');
+    }
+    const look = readData(MAX_LOOK_BYTES);
+    if (!validLook(look)) fail('invalid-look');
+    if ((look[0] >>> 2) !== version) fail('version-mismatch');
+
+    let toy = null;
+    if (flags === FLAG_NUMERIC_TOY) {
+      toy = u16le();
+    } else if (pos < bytes.length) {
+      // Optional custom-toy trailer.
+      need(TOY_TRAILER_MAGIC.length + 4);
+      const trailerMagic = new TextDecoder().decode(bytes.slice(pos, pos + TOY_TRAILER_MAGIC.length));
+      pos += TOY_TRAILER_MAGIC.length;
+      if (trailerMagic !== TOY_TRAILER_MAGIC) fail('bad-trailer');
+      const trailerLen = u32le();
+      if (trailerLen > MAX_PTC_BYTES) fail('size limit');
+      need(trailerLen);
+      let parsed;
+      try {
+        parsed = JSON.parse(utf8Strict.decode(bytes.slice(pos, pos + trailerLen)));
+      } catch {
+        fail('bad-trailer');
+      }
+      pos += trailerLen;
+      const entry = parsed && Array.isArray(parsed.characters) ? parsed.characters[0] : null;
+      const toyInfo = entry && entry.toy;
+      if (
+        !parsed || !TOY_SCHEMAS.includes(parsed.schema) || parsed.version !== 1 ||
+        !entry || entry.index !== 0 || !toyInfo ||
+        toyInfo.kind !== 'custom' || toyInfo.codec !== 'pony-town-plush' ||
+        toyInfo.lookVersion !== version
+      ) fail('bad-trailer');
+      let toyLook;
+      try {
+        toyLook = base64ToBytes(toyInfo.lookBase64);
+      } catch {
+        fail('bad-trailer');
+      }
+      if (!validLook(toyLook)) fail('bad-trailer');
+      toy = toyLook;
+    }
+    if (pos !== bytes.length) fail('trailing-data');
+    return { name, version, look, toy };
+  }
+
+  function isPtcText(text) {
+    try {
+      decodePtc(text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  const api = Object.freeze({
+    MAGIC,
+    CONTAINER_VERSION,
+    LOOK_VERSIONS,
+    FLAG_NUMERIC_TOY,
+    MAX_LOOK_BYTES,
+    MAX_PTC_BYTES,
+    MAX_PTC_TEXT,
+    bytesOf,
+    validLook,
+    lookVersion,
+    sanitizeName,
+    safeFilename,
+    bytesToBase64,
+    base64ToBytes,
+    encodePtc,
+    decodePtc,
+    isPtcText
+  });
+
+  globalThis.HiraexportPtc = api;
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+})();
+
+/* ================= shared/geo.js ================= */
+/*
+ * Small geometry helpers for the tracking panel. Coordinates are the
+ * game's raw world units; the game canvas uses x-right / y-down, so
+ * compass directions below follow screen orientation (E, SE, S, ...).
+ * This is a relative heading aid only — it never persists positions.
+ */
+(() => {
+  'use strict';
+
+  const COMPASS_8 = ['E', 'SE', 'S', 'SW', 'W', 'NW', 'N', 'NE'];
+
+  function finitePoint(p) {
+    return Boolean(p && Number.isFinite(p.x) && Number.isFinite(p.y));
+  }
+
+  function distance(a, b) {
+    if (!finitePoint(a) || !finitePoint(b)) return null;
+    return Math.hypot(b.x - a.x, b.y - a.y);
+  }
+
+  function compass(from, to) {
+    if (!finitePoint(from) || !finitePoint(to)) return null;
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    if (dx === 0 && dy === 0) return 'here';
+    const degrees = (Math.atan2(dy, dx) * 180) / Math.PI; // 0=E, 90=S (y down)
+    const normalized = (degrees + 360) % 360;
+    return COMPASS_8[Math.round(normalized / 45) % 8];
+  }
+
+  function trend(previous, current) {
+    if (previous === null || previous === undefined || current === null || current === undefined) return null;
+    if (current < previous - 0.001) return 'closer';
+    if (current > previous + 0.001) return 'farther';
+    return 'same';
+  }
+
+  const api = Object.freeze({ distance, compass, trend, COMPASS_8 });
+  globalThis.HiraexportGeo = api;
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+})();
+
+/* ================= bridge/bridge.js (userscript-adapted) ================= */
+/*
+ * Hiraexport bridge — runs in the MAIN world of pony.town.
+ *
+ * Responsibilities (all data comes from the already-loaded game client;
+ * this file never asks the server for anything new):
+ *   - find the Angular game object and the map regions / entities in it
+ *   - capture each pony's look bytes when the game queues an appearance
+ *     update (some clients encrypt look bytes with a rotating XOR key;
+ *     the key/field names are recovered from the game's own bootstrap
+ *     script, fetched same-origin with credentials omitted)
+ *   - answer panel requests: status, player list, positions, .ptc
+ *     snapshots, and applying an imported look to the LOCAL player only
+ *
+ * Security notes:
+ *   - every message is validated (source, origin, type, UUID request id,
+ *     action allowlist, payload size) before it is touched
+ *   - the only network fetch is the same-origin bootstrap script, capped
+ *     at 12 MB with a timeout; no credentials, no third-party hosts
+ *   - hooks installed on game objects are restored on stop()
+ *   - positions are read on demand and never stored by this file
+ */
+(() => {
+  'use strict';
+  if (globalThis.__hiraexportBridge) return;
+
+  const ptc = globalThis.HiraexportPtc;
+  if (!ptc) return;
+
+  const REQUEST_TYPE = 'hiraexport:bridge-request';
+  const RESULT_TYPE = 'hiraexport:bridge-result';
+  const UUID_RE = /^[a-f0-9-]{36}$/;
+  const ACTIONS = ['status', 'listPlayers', 'snapshot', 'position', 'apply'];
+  const MAX_ENTITIES = 5000;
+  const MAX_SPEC_BYTES = 12000000;
+
+  let game = null;
+  let spec = null; // { encrypted, dataField, field, key }
+  let specUrl = '';
+  let specLoading = false;
+  let nextSpecTry = 0;
+
+  let looks = new WeakMap(); // pony -> decoded Uint8Array
+  const lookObjects = new WeakMap(); // pony -> original look object
+  // Ponies captured before the decryption spec is known are kept in a
+  // small capped Map (WeakMap is not iterable, and they must be retried
+  // once the spec arrives). Entries are removed as soon as they decode.
+  const rawLookObjects = new Map(); // pony -> look object awaiting spec
+  const MAX_RAW_LOOKS = 500;
+  function rememberRaw(pony, lookObj) {
+    if (rawLookObjects.has(pony)) rawLookObjects.delete(pony);
+    rawLookObjects.set(pony, lookObj);
+    while (rawLookObjects.size > MAX_RAW_LOOKS) {
+      rawLookObjects.delete(rawLookObjects.keys().next().value);
+    }
+  }
+  const sources = new Map(); // source object -> { method, field, restore }
+  let queueSource = null; // { source, method } used to apply our own look
+
+  let discovery = null;
+  let nextDiscovery = 0;
+  let timer = 0;
+  let stopped = false;
+  const regionFields = new WeakMap(); // map object -> property name holding regions
+
+  /* ---------------- small helpers ---------------- */
+
+  const isObject = (v) => Boolean(v) && typeof v === 'object';
+  const safeId = (v) => v?.j ?? v?.U ?? v?.id;
+  const idString = (v) => {
+    const id = safeId(v);
+    if (typeof id === 'number' && Number.isSafeInteger(id)) return String(id);
+    if (typeof id === 'string' && id.length > 0 && id.length < 80) return id;
+    return null;
+  };
+  const ponyName = (v) => ptc.sanitizeName(v?.B ?? v?.name ?? v?.displayName);
+
+  function xorWithKey(raw, key) {
+    const out = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) out[i] = raw[i] ^ ((key >>> ((i % 4) * 8)) & 255);
+    return out;
+  }
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const DEFAULT_PACE_MS = 450;
+  const MAX_PACE_MS = 1000;
+  function clampPaceMs(value) {
+    if (!Number.isFinite(value)) return DEFAULT_PACE_MS;
+    return Math.min(MAX_PACE_MS, Math.max(0, Math.round(value)));
+  }
+
+  function readToy(p) {
+    const extra = Array.isArray(p?.options) ? p.options.find((o) => o?.type === 0) : p?.options;
+    if (!extra || extra.type !== 0) return null;
+    const toy = extra.toy;
+    if (Number.isInteger(toy) && toy >= 0 && toy <= 65535) return { kind: 'id', value: toy };
+    const raw = ptc.bytesOf(toy);
+    if (raw && ptc.validLook(raw)) return { kind: 'custom', lookBase64: ptc.bytesToBase64(raw) };
+    return null;
+  }
+
+  /* ---------------- Angular / game discovery ---------------- */
+
+  function readRoots() {
+    const roots = [];
+    let testabilities = [];
+    try {
+      testabilities = (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window).getAllAngularTestabilities?.() || [];
+    } catch {
+      testabilities = [];
+    }
+    for (const test of testabilities) {
+      let injector = test?._destroyRef;
+      for (let hop = 0; injector && hop < 10; hop++, injector = injector.parent) {
+        if (Object.prototype.toString.call(injector.records) === '[object Map]') {
+          for (const row of injector.records.values()) {
+            if (row?.value && typeof row.value === 'object') roots.push(row.value);
+          }
+        }
+      }
+    }
+    return roots;
+  }
+
+  function isRegion(value) {
+    return Boolean(
+      value && typeof value === 'object' &&
+      Number.isSafeInteger(value.x) && Number.isSafeInteger(value.y) &&
+      ArrayBuffer.isView(value.tiles) && value.tiles.BYTES_PER_ELEMENT === 1 && value.tiles.length === 64
+    );
+  }
+
+  function isRegionCollection(value) {
+    return (
+      Array.isArray(value) && value.length > 0 && value.length <= 16384 &&
+      value.slice(0, 4).every(isRegion)
+    );
+  }
+
+  function regionsOf(map) {
+    if (!isObject(map)) return [];
+    const cached = regionFields.get(map);
+    if (cached) {
+      const value = Object.getOwnPropertyDescriptor(map, cached)?.value;
+      if (isRegionCollection(value)) return value;
+      regionFields.delete(map);
+    }
+    for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(map)).slice(0, 200)) {
+      if (isRegionCollection(descriptor.value)) {
+        regionFields.set(map, key);
+        return descriptor.value;
+      }
+    }
+    return [];
+  }
+
+  function collectEntities() {
+    const byId = new Map();
+    if (!game) return byId;
+    for (const region of regionsOf(game.map)) {
+      if (!Array.isArray(region.entities)) continue;
+      for (const entity of region.entities) {
+        if (byId.size >= MAX_ENTITIES) return byId;
+        const id = idString(entity);
+        if (!id || byId.has(id)) continue;
+        byId.set(id, { entity, region });
+      }
+    }
+    return byId;
+  }
+
+  function extractPosition(entity, region) {
+    const pairs = [['x', 'y'], ['px', 'py'], ['_x', '_y'], ['posX', 'posY'], ['worldX', 'worldY']];
+    for (const [kx, ky] of pairs) {
+      if (Number.isFinite(entity?.[kx]) && Number.isFinite(entity?.[ky])) {
+        return { x: entity[kx], y: entity[ky], precision: 'exact' };
+      }
+    }
+    const nestedKeys = ['pos', 'position', 'location', 'loc', 'coords', 'coordinate', 'world'];
+    for (const key of nestedKeys) {
+      const p = entity?.[key];
+      if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+        return { x: p.x, y: p.y, precision: 'exact' };
+      }
+    }
+    // One more level: any nested {x, y} object with sane magnitudes.
+    for (const value of Object.values(Object.getOwnPropertyDescriptors(entity || {}))) {
+      const child = value?.value;
+      if (
+        child && typeof child === 'object' && !ArrayBuffer.isView(child) &&
+        Number.isFinite(child.x) && Number.isFinite(child.y) &&
+        Math.abs(child.x) < 1e6 && Math.abs(child.y) < 1e6
+      ) {
+        return { x: child.x, y: child.y, precision: 'exact' };
+      }
+    }
+    if (region && Number.isSafeInteger(region.x) && Number.isSafeInteger(region.y)) {
+      return { x: region.x, y: region.y, precision: 'region' };
+    }
+    return null;
+  }
+
+  function findOwn(byId) {
+    const candidates = [
+      game?.C, game?.player, game?.self, game?.currentPlayer,
+      game?.localPlayer, game?.me, game?.ownPony
+    ];
+    const wanted = new Set([...byId.values()].map((entry) => entry.entity));
+    for (const candidate of candidates) {
+      if (candidate && wanted.has(candidate)) return candidate;
+    }
+    for (const candidate of candidates) {
+      if (candidate && idString(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  function entityDto(id, entry, ownId) {
+    const pos = extractPosition(entry.entity, entry.region);
+    return {
+      id,
+      name: ponyName(entry.entity),
+      isSelf: ownId !== null && id === ownId,
+      x: pos ? pos.x : null,
+      y: pos ? pos.y : null,
+      precision: pos ? pos.precision : 'unknown'
+    };
+  }
+
+  /* ---------------- look format (decryption) spec ---------------- */
+
+  function parseSpec(code) {
+    if (typeof code !== 'string' || code.length > MAX_SPEC_BYTES) return null;
+    const getter = /function\s+[\w$]+\s*\(\s*([\w$]+)\s*\)\s*\{\s*return\s+\1\.([\w$]+)\s*&&\s*\(\s*([\w$]+)\s*\(\s*\1\.([\w$]+)\s*\)\s*,\s*\1\.([\w$]+)\s*=\s*!1\s*\)\s*,\s*\1\.([\w$]+)\s*\}/.exec(code);
+    if (!getter) return null;
+    const [, , encryptedField, decryptName, dataField, , logicalField] = getter;
+    if (!encryptedField || !dataField || !logicalField || !decryptName) return null;
+    const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const decrypt = new RegExp(
+      'function\\s+' + escape(decryptName) + '\\s*\\(\\s*[\\w$]+\\s*\\)\\s*\\{\\s*return\\s+[\\w$]+\\s*\\(\\s*[\\w$]+\\s*,\\s*([\\w$]+)\\s*\\)\\s*\\}'
+    ).exec(code);
+    if (!decrypt) return null;
+    const token = decrypt[1];
+    let literal = null;
+    if (/^(0x[0-9a-fA-F]+|\d+)$/.test(token)) {
+      literal = token;
+    } else {
+      const assignment = new RegExp('[,;\\s{]' + escape(token) + '\\s*=\\s*(0x[0-9a-fA-F]+|\\d+)').exec(code);
+      literal = assignment ? assignment[1] : null;
+    }
+    const key = literal ? Number(literal) : 0;
+    if (!Number.isInteger(key) || key < 1 || key > 0xffffffff) return null;
+    return { encrypted: encryptedField, dataField, field: logicalField, key };
+  }
+
+  async function fetchSpec() {
+    if (specLoading || spec || Date.now() < nextSpecTry) return;
+    nextSpecTry = Date.now() + 15000;
+    let urlText = '';
+    for (const script of document.scripts || []) {
+      try {
+        const url = new URL(script.src, location.href);
+        if (
+          url.origin === location.origin &&
+          url.pathname.startsWith('/assets/scripts/') &&
+          /bootstrap-[\w-]+\.js$/.test(url.pathname)
+        ) {
+          urlText = url.href;
+          break;
+        }
+      } catch {
+        /* ignore malformed src */
+      }
+    }
+    if (!urlText || urlText === specUrl) return;
+    specLoading = true;
+    try {
+      // Same-origin only, no credentials, hard size + time caps.
+      const response = await fetch(urlText, {
+        credentials: 'omit',
+        cache: 'force-cache',
+        signal: AbortSignal.timeout(10000)
+      });
+      if (!response.ok) return;
+      const declared = Number(response.headers.get('content-length'));
+      if (Number.isFinite(declared) && declared > MAX_SPEC_BYTES) return;
+      const text = await response.text();
+      if (text.length > MAX_SPEC_BYTES) return;
+      const parsed = parseSpec(text);
+      if (parsed) {
+        spec = parsed;
+        specUrl = urlText;
+        // Anything captured before the spec was known can now be decoded.
+        for (const [pony, lookObj] of Array.from(rawLookObjects)) {
+          try { capture(pony, lookObj); } catch { /* ignore */ }
+        }
+      }
+    } catch {
+      /* offline / blocked — retry later */
+    } finally {
+      specLoading = false;
+    }
+  }
+
+  /* ---------------- look capture ---------------- */
+
+  function decodeLook(lookObj) {
+    if (!isObject(lookObj)) return null;
+    if (spec) {
+      // Reading the logical field first matters: the game's getter lazily
+      // decrypts the data field and flips the encrypted flag.
+      let logical = null;
+      try { logical = lookObj[spec.field]; } catch { logical = null; }
+      const logicalBytes = ptc.bytesOf(logical);
+      if (logicalBytes && ptc.validLook(logicalBytes)) return new Uint8Array(logicalBytes);
+      let rawField = null;
+      try { rawField = lookObj[spec.dataField]; } catch { rawField = null; }
+      const rawBytes = ptc.bytesOf(rawField);
+      if (!rawBytes) return null;
+      const encrypted = (() => { try { return lookObj[spec.encrypted] === true; } catch { return false; } })();
+      if (!encrypted) return ptc.validLook(rawBytes) ? new Uint8Array(rawBytes) : null;
+      const plain = xorWithKey(rawBytes, spec.key);
+      return ptc.validLook(plain) ? plain : null;
+    }
+    // Spec not known yet: keep any plausible plain look; undecodable
+    // objects are retried once the spec arrives.
+    for (const descriptor of Object.values(Object.getOwnPropertyDescriptors(lookObj)).slice(0, 60)) {
+      const raw = ptc.bytesOf(descriptor.value);
+      if (raw && ptc.validLook(raw)) return new Uint8Array(raw);
+    }
+    return null;
+  }
+
+  function capture(pony, lookObj) {
+    if (!isObject(pony) || !isObject(lookObj)) return;
+    lookObjects.set(pony, lookObj);
+    const decoded = decodeLook(lookObj);
+    if (decoded) {
+      looks.set(pony, decoded);
+      rawLookObjects.delete(pony);
+    } else {
+      rememberRaw(pony, lookObj);
+    }
+  }
+
+  function attach(source) {
+    if (!isObject(source) || sources.has(source)) return;
+    const proto = Object.getPrototypeOf(source);
+    if (!proto) return;
+    for (const key of Object.getOwnPropertyNames(proto)) {
+      if (key === 'constructor') continue;
+      const descriptor = Object.getOwnPropertyDescriptor(proto, key);
+      const original = descriptor?.value;
+      if (typeof original !== 'function') continue;
+      const match = Function.prototype.toString.call(original)
+        .match(/this\.([\w$]+)\.push\(\{\s*pony\s*:\s*[\w$]+,\s*look\s*:\s*[\w$]+\s*\}\)/);
+      if (!match || !Array.isArray(source[match[1]])) continue;
+      const own = Object.getOwnPropertyDescriptor(source, key);
+      const invoke = own?.value || original;
+      if (typeof invoke !== 'function') continue;
+      const field = match[1];
+      const wrapped = function (pony, look) {
+        try { capture(pony, look); } catch { /* never break the game */ }
+        return Reflect.apply(invoke, this, arguments);
+      };
+      try {
+        Object.defineProperty(source, key, { configurable: true, writable: true, value: wrapped });
+      } catch {
+        continue;
+      }
+      sources.set(source, {
+        method: key,
+        field,
+        restore() {
+          try {
+            if (source[key] === wrapped) {
+              if (own) Object.defineProperty(source, key, own);
+              else delete source[key];
+            }
+          } catch { /* ignore */ }
+          if (queueSource && queueSource.source === source) queueSource = null;
+        }
+      });
+      queueSource = { source, method: key, field };
+      if (discovery) discovery.found.add(source);
+      return;
+    }
+  }
+
+  function discover() {
+    const roots = readRoots();
+    const current = roots.find((v) => v?.map && v?.playerCamera?.camera);
+    if (current !== game) {
+      for (const info of sources.values()) info.restore();
+      sources.clear();
+      queueSource = null;
+      game = current || null;
+      discovery = null;
+    }
+    if (!game) return;
+    discovery ||= { queue: [[game, 0]], index: 0, seen: new WeakSet(), found: new Set() };
+    const began = performance.now();
+    for (
+      let count = 0;
+      count < 300 && discovery.index < discovery.queue.length && discovery.index < 12000 &&
+      performance.now() - began < 3;
+      count++
+    ) {
+      const [value, depth] = discovery.queue[discovery.index++];
+      if (
+        !value || typeof value !== 'object' || discovery.seen.has(value) ||
+        value instanceof Node || ArrayBuffer.isView(value) || Object.prototype.toString.call(value) === '[object ArrayBuffer]' ||
+        Object.prototype.toString.call(value) === '[object Map]' || Object.prototype.toString.call(value) === '[object Set]'
+      ) continue;
+      discovery.seen.add(value);
+      if (!Array.isArray(value)) {
+        try { attach(value); } catch { /* ignore */ }
+      }
+      if (depth >= 5 || sources.has(value)) continue;
+      for (const item of Object.values(Object.getOwnPropertyDescriptors(value)).slice(0, 160)) {
+        const child = item.value;
+        if (child && typeof child === 'object' && discovery.queue.length < 12000) {
+          discovery.queue.push([child, depth + 1]);
+        }
+      }
+    }
+    if (discovery.found.size || discovery.index >= discovery.queue.length || discovery.index >= 12000) {
+      for (const [source, info] of sources) {
+        if (!discovery.found.has(source)) {
+          info.restore();
+          sources.delete(source);
+        }
+      }
+      discovery = null;
+      nextDiscovery = Date.now() + (sources.size ? 10000 : 1500);
+    }
+  }
+
+  function scanQueues() {
+    for (const [source, info] of sources) {
+      const refs = source[ind];
+      if (Array.isArray(refs)) {
+        for (const ref of refs.slice(0, 2000)) {
+          try { capture(ref?.pony, ref?.look); } catch { /* ignore */ }
+        }
+      }
+    }
+  }
+
+  /* ---------------- panel actions ---------------- */
+
+  function actionStatus() {
+    let players = 0;
+    try { players = collectEntities().size; } catch { players = 0; }
+    return {
+      ready: Boolean(game),
+      specLoaded: Boolean(spec),
+      capturing: sources.size > 0,
+      players
+    };
+  }
+
+  function actionList() {
+    const byId = collectEntities();
+    const own = findOwn(byId);
+    const ownId = own ? idString(own) : null;
+    const list = [...byId.entries()].map(([id, entry]) => entityDto(id, entry, ownId));
+    list.sort((a, b) => (a.isSelf === b.isSelf ? a.name.localeCompare(b.name) : a.isSelf ? -1 : 1));
+    return { players: list, selfId: ownId };
+  }
+
+  function actionPosition(id) {
+    const byId = collectEntities();
+    const own = findOwn(byId);
+    const ownId = own ? idString(own) : null;
+    const entry = byId.get(id);
+    const target = entry ? entityDto(id, entry, ownId) : null;
+    let self = null;
+    if (ownId && byId.has(ownId)) self = entityDto(ownId, byId.get(ownId), ownId);
+    return { found: Boolean(target), target, self };
+  }
+
+  function actionSnapshot(id) {
+    scanQueues();
+    const byId = collectEntities();
+    const entry = byId.get(id);
+    if (!entry) return { ready: false, reason: 'not-found' };
+    let look = looks.get(entry.entity);
+    if (!look && rawLookObjects.has(entry.entity)) {
+      capture(entry.entity, rawLookObjects.get(entry.entity));
+      look = looks.get(entry.entity);
+    }
+    if (!look) return { ready: false, reason: 'look-not-captured', name: ponyName(entry.entity) };
+    return {
+      ready: true,
+      name: ponyName(entry.entity),
+      lookBase64: ptc.bytesToBase64(look),
+      toy: readToy(entry.entity)
+    };
+  }
+
+  function decodeToyDto(toy) {
+    if (toy === null || toy === undefined) return null;
+    if (typeof toy !== 'object') throw new Error('bad-toy');
+    if (toy.kind === 'id' && Number.isInteger(toy.value) && toy.value >= 0 && toy.value <= 65535) {
+      return { kind: 'id', value: toy.value };
+    }
+    if (toy.kind === 'custom' && typeof toy.lookBase64 === 'string') {
+      const look = ptc.base64ToBytes(toy.lookBase64);
+      if (!ptc.validLook(look)) throw new Error('bad-toy');
+      return { kind: 'custom', look };
+    }
+    throw new Error('bad-toy');
+  }
+
+  function applyToy(own, toy) {
+    if (!toy) return false;
+    try {
+      const extra = Array.isArray(own.options) ? own.options.find((o) => o?.type === 0) : own.options;
+      if (!extra || extra.type !== 0) return false;
+      extra.toy = toy.kind === 'id' ? toy.value : new Uint8Array(toy.look);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function buildLookObject(plain) {
+    // Fresh look object shaped like the ones the game itself builds.
+    const obj = {};
+    if (!spec) {
+      obj.look = new Uint8Array(plain);
+      return obj;
+    }
+    const wasEncrypted = true; // fresh objects built by the game start encrypted
+    obj[spec.dataField] = wasEncrypted ? xorWithKey(plain, spec.key) : new Uint8Array(plain);
+    obj[spec.encrypted] = wasEncrypted;
+    try {
+      Object.defineProperty(obj, spec.field, {
+        configurable: true, writable: true, enumerable: true,
+        value: new Uint8Array(plain)
+      });
+    } catch { /* logical field read will go through the lazy path instead */ }
+    return obj;
+  }
+
+  function mutateLookObject(lookObj, plain) {
+    if (!spec) return false;
+    try {
+      const wasEncrypted = (() => { try { return lookObj[spec.encrypted] === true; } catch { return false; } })();
+      lookObj[spec.dataField] = wasEncrypted ? xorWithKey(plain, spec.key) : new Uint8Array(plain);
+      lookObj[spec.encrypted] = wasEncrypted;
+      try {
+        Object.defineProperty(lookObj, spec.field, {
+          configurable: true, writable: true, enumerable: true,
+          value: new Uint8Array(plain)
+        });
+      } catch {
+        try { lookObj[spec.field] = new Uint8Array(plain); } catch { /* ignore */ }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function actionApply(payload) {
+    if (!payload || typeof payload.lookBase64 !== 'string' || payload.lookBase64.length > 90000) {
+      return { ok: false, error: 'bad-payload' };
+    }
+    let plain;
+    try {
+      plain = ptc.base64ToBytes(payload.lookBase64);
+    } catch {
+      return { ok: false, error: 'bad-look' };
+    }
+    if (!ptc.validLook(plain)) return { ok: false, error: 'bad-look' };
+    let toy;
+    try {
+      toy = decodeToyDto(payload.toy ?? null);
+    } catch {
+      return { ok: false, error: 'bad-toy' };
+    }
+
+    // Technical pacing between stages (paceMs): applying in one burst can
+    // make the client hitch while it processes the appearance change, so
+    // each stage is separated by a fixed pause. This is a stability
+    // measure only -- fixed interval, same every run, no variation.
+    const paceMs = clampPaceMs(payload.paceMs);
+    const pace = () => (paceMs > 0 ? sleep(paceMs) : Promise.resolve());
+
+    await pace(); // stage boundary: validation done
+    if (!game) return { ok: false, error: 'game-not-ready' };
+    scanQueues();
+    const byId = collectEntities();
+    const own = findOwn(byId);
+    if (!own) return { ok: false, error: 'own-player-not-found' };
+
+    await pace(); // stage boundary: local player located
+    const existing = lookObjects.get(own);
+    let prepared = null;
+    let mutated = false;
+    if (existing && spec) {
+      mutated = mutateLookObject(existing, plain);
+      if (mutated) prepared = existing;
+    }
+    if (!prepared) prepared = buildLookObject(plain);
+
+    await pace(); // stage boundary: look object prepared
+    let via = null;
+    if (queueSource && typeof queueSource.source?.[queueSource.method] === 'function') {
+      try {
+        Reflect.apply(queueSource.source[queueSource.method], queueSource.source, [own, prepared]);
+        via = 'queue';
+      } catch {
+        via = null;
+      }
+    }
+    if (!via && mutated) via = 'mutate';
+    if (!via) return { ok: false, error: 'apply-unavailable', toyApplied: false };
+
+    await pace(); // stage boundary: appearance queued, let the client process it
+    looks.set(own, new Uint8Array(plain));
+    const toyApplied = applyToy(own, toy);
+
+    await pace(); // stage boundary: toy applied, let the client render before the panel refreshes
+    return { ok: true, via, toyApplied, paceMs };
+  }
+
+  /* ---------------- message validation / dispatch ---------------- */
+
+  async function dispatch(action, payload) {
+    switch (action) {
+      case 'status': return actionStatus();
+      case 'listPlayers': return actionList();
+      case 'position': {
+        const id = typeof payload?.id === 'string' ? payload.id : '';
+        if (!id || id.length > 80) return { found: false, target: null, self: null };
+        return actionPosition(id);
+      }
+      case 'snapshot': {
+        const id = typeof payload?.id === 'string' ? payload.id : '';
+        if (!id || id.length > 80) return { ready: false, reason: 'bad-id' };
+        return actionSnapshot(id);
+      }
+      case 'apply': return actionApply(payload);
+      default: return { ok: false, error: 'unknown-action' };
+    }
+  }
+
+  async function receive(event) {
+    const data = event.data;
+    if (
+      event.source !== window ||
+      event.origin !== location.origin ||
+      !data || data.type !== REQUEST_TYPE ||
+      !ACTIONS.includes(data.action) ||
+      typeof data.requestId !== 'string' || !UUID_RE.test(data.requestId)
+    ) return;
+    let result;
+    try {
+      result = await dispatch(data.action, data.payload || {});
+    } catch {
+      result = { ok: false, error: 'bridge-error' };
+    }
+    try {
+      window.postMessage({ type: RESULT_TYPE, requestId: data.requestId, result }, location.origin);
+    } catch { /* page torn down */ }
+  }
+
+  /* ---------------- main loop ---------------- */
+
+  function tick() {
+    if (stopped) return;
+    try {
+      if (!spec) void fetchSpec();
+      if (discovery || Date.now() >= nextDiscovery) discover();
+      if (!document.hidden) scanQueues();
+    } catch { /* never break the game */ }
+    timer = setTimeout(tick, discovery || !sources.size ? 80 : 350);
+  }
+
+  addEventListener('message', receive);
+  globalThis.__hiraexportBridge = {
+    version: '0.1.0',
+    stop() {
+      stopped = true;
+      clearTimeout(timer);
+      removeEventListener('message', receive);
+      for (const info of sources.values()) info.restore();
+      sources.clear();
+      queueSource = null;
+      looks = new WeakMap();
+      rawLookObjects.clear();
+      delete globalThis.__hiraexportBridge;
+    }
+  };
+  tick();
+})();
+
+/* ================= content/content.js ================= */
+/*
+ * Hiraexport content script (isolated world).
+ *
+ * Relay between the extension panel and the MAIN-world bridge, plus
+ * enforcement of the user's security toggles and rate limits. This file
+ * never talks to the network and never writes data derived from other
+ * players anywhere except the return value of an explicit user action
+ * (export downloads a file the user asked for; positions are relayed
+ * ephemerally and are never stored here).
+ */
+(() => {
+  'use strict';
+  const ptc = globalThis.HiraexportPtc;
+  if (!ptc) return;
+
+  const REQUEST_TYPE = 'hiraexport:bridge-request';
+  const RESULT_TYPE = 'hiraexport:bridge-result';
+  const PANEL_TYPE = 'hiraexport:panel';
+
+  const settings = { allowExport: true, allowApply: true, allowTracking: true, paceMs: 450 };
+  const pending = new Map(); // requestId -> { resolve, reject, timer }
+  const lastCallAt = new Map(); // action -> epoch ms (rate limiting)
+
+  function loadSettings() {
+    try {
+      chrome.storage?.local.get(
+        { hiraexportSettings: null },
+        (items) => {
+          const saved = items?.hiraexportSettings;
+          if (saved && typeof saved === 'object') {
+            for (const key of Object.keys(settings)) {
+              if (typeof saved[key] === 'boolean') settings[key] = saved[key];
+            }
+            if (Number.isFinite(saved.paceMs)) {
+              settings.paceMs = Math.min(1000, Math.max(0, Math.round(saved.paceMs)));
+            }
+          }
+        }
+      );
+      chrome.storage?.onChanged.addListener((changes, area) => {
+        if (area !== 'local' || !changes.hiraexportSettings?.newValue) return;
+        const saved = changes.hiraexportSettings.newValue;
+        for (const key of Object.keys(settings)) {
+          if (typeof saved[key] === 'boolean') settings[key] = saved[key];
+        }
+        if (Number.isFinite(saved.paceMs)) {
+          settings.paceMs = Math.min(1000, Math.max(0, Math.round(saved.paceMs)));
+        }
+      });
+    } catch { /* storage unavailable: keep defaults */ }
+  }
+
+  function rateLimited(action, minMs) {
+    const now = Date.now();
+    const last = lastCallAt.get(action) || 0;
+    if (now - last < minMs) return true;
+    lastCallAt.set(action, now);
+    return false;
+  }
+
+  function callBridge(action, payload, timeoutMs = 4000) {
+    return new Promise((resolve, reject) => {
+      const requestId = crypto.randomUUID();
+      const timer = setTimeout(() => {
+        pending.delete(requestId);
+        reject(new Error('bridge-timeout'));
+      }, timeoutMs);
+      pending.set(requestId, { resolve, reject, timer });
+      try {
+        window.postMessage({ type: REQUEST_TYPE, requestId, action, payload: payload || {} }, location.origin);
+      } catch (err) {
+        clearTimeout(timer);
+        pending.delete(requestId);
+        reject(err);
+      }
+    });
+  }
+
+  addEventListener('message', (event) => {
+    if (event.source !== window || event.origin !== location.origin) return;
+    const data = event.data;
+    if (!data || data.type !== RESULT_TYPE || typeof data.requestId !== 'string') return;
+    const entry = pending.get(data.requestId);
+    if (!entry) return;
+    pending.delete(data.requestId);
+    clearTimeout(entry.timer);
+    entry.resolve(data.result);
+  });
+
+  function toyFromDto(toy) {
+    if (!toy) return null;
+    if (toy.kind === 'id') return toy.value;
+    if (toy.kind === 'custom') return ptc.base64ToBytes(toy.lookBase64);
+    return null;
+  }
+
+  async function handle(action, payload) {
+    switch (action) {
+      case 'ping':
+        return { pong: true, settings: { ...settings } };
+      case 'status':
+        return callBridge('status', {});
+      case 'listPlayers': {
+        if (!settings.allowExport && !settings.allowTracking) {
+          return { players: [], selfId: null, denied: 'tracking-and-export-disabled' };
+        }
+        if (rateLimited('listPlayers', 400)) return { players: [], selfId: null, denied: 'rate-limited' };
+        return callBridge('listPlayers', {});
+      }
+      case 'position': {
+        if (!settings.allowTracking) return { found: false, denied: 'tracking-disabled' };
+        if (rateLimited('position', 300)) return { found: false, denied: 'rate-limited' };
+        return callBridge('position', { id: String(payload?.id || '') });
+      }
+      case 'exportPtc': {
+        if (!settings.allowExport) return { ok: false, error: 'export-disabled' };
+        if (rateLimited('exportPtc', 500)) return { ok: false, error: 'rate-limited' };
+        const snapshot = await callBridge('snapshot', { id: String(payload?.id || '') }, 6000);
+        if (!snapshot?.ready) return { ok: false, error: snapshot?.reason || 'not-ready', name: snapshot?.name };
+        let ptcText;
+        try {
+          ptcText = ptc.encodePtc({
+            name: snapshot.name,
+            look: ptc.base64ToBytes(snapshot.lookBase64),
+            toy: toyFromDto(snapshot.toy)
+          });
+        } catch {
+          return { ok: false, error: 'encode-failed' };
+        }
+        return {
+          ok: true,
+          name: ptc.sanitizeName(snapshot.name),
+          filename: ptc.safeFilename(snapshot.name),
+          ptcText
+        };
+      }
+      case 'apply': {
+        if (!settings.allowApply) return { ok: false, error: 'apply-disabled' };
+        if (rateLimited('apply', 1500)) return { ok: false, error: 'rate-limited' };
+        const lookBase64 = typeof payload?.lookBase64 === 'string' ? payload.lookBase64 : '';
+        if (!lookBase64 || lookBase64.length > 90000) return { ok: false, error: 'bad-payload' };
+        const paceMs = Number.isFinite(payload?.paceMs)
+          ? Math.min(1000, Math.max(0, Math.round(payload.paceMs)))
+          : settings.paceMs;
+        return callBridge('apply', { lookBase64, toy: payload?.toy ?? null, paceMs }, 12000);
+      }
+      default:
+        return { ok: false, error: 'unknown-action' };
+    }
+  }
+
+  // Internal API for content/inpage-ui.js (same isolated world, loaded
+  // after this file): reuse the one enforcement path for toggles,
+  // rate limits, and pacing instead of duplicating bridge calls.
+  globalThis.__hiraexportContent = Object.freeze({
+    handle,
+    getSettings: () => ({ ...settings })
+  });
+
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    // Only our own extension pages may drive the bridge.
+    if (sender.id !== chrome.runtime.id) return false;
+    if (!message || message.type !== PANEL_TYPE || typeof message.action !== 'string') return false;
+    handle(message.action, message.payload || {})
+      .then((result) => sendResponse({ ok: true, result }))
+      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : 'error' }));
+    return true; // async response
+  });
+
+  loadSettings();
+})();
+
+/* ================= content/inpage-ui.js ================= */
+/*
+ * Hiraexport in-page UI (isolated world, Shadow DOM).
+ *
+ * A floating "H" button injected into pony.town itself, opening a small
+ * panel with the same actions as the extension side panel: player list,
+ * real-time tracking, .ptc export/import, and the security toggles.
+ *
+ * This exists because side panels are desktop-only Chrome: on mobile
+ * browsers (and anywhere the action button/side panel is unavailable)
+ * this in-page panel is the way to reach the UI. The host element lives
+ * in the page, but all markup/styles are inside a shadow root, so game
+ * CSS cannot leak in and our CSS cannot leak out. Player names are only
+ * ever rendered via textContent. Positions are memory-only here too,
+ * and polling stops completely when the panel is closed.
+ *
+ * It reuses content.js (loaded before this file in the same isolated
+ * world) through globalThis.__hiraexportContent, so toggles, rate
+ * limits, and pacing are enforced in exactly one place.
+ */
+(() => {
+  'use strict';
+  const ptc = globalThis.HiraexportPtc;
+  const geo = globalThis.HiraexportGeo;
+  const api = globalThis.__hiraexportContent;
+  if (!ptc || !geo || !api || typeof api.handle !== 'function') return;
+  if (document.getElementById('hiraexport-host')) return;
+
+  const STYLE = `
+    :host { all: initial; }
+    * { box-sizing: border-box; }
+    button, input, select { font: inherit; }
+    .fab {
+      position: fixed; right: 14px; bottom: 96px; z-index: 2147483647;
+      width: 52px; height: 52px; border-radius: 16px; border: 1px solid rgba(255,255,255,.35);
+      background: linear-gradient(135deg, #b388ff, #7c4dff 60%, #5e35b1);
+      color: #fff; font-size: 26px; font-weight: 800; cursor: pointer;
+      box-shadow: 0 6px 18px rgba(0,0,0,.45); pointer-events: auto;
+      display: grid; place-items: center;
+    }
+    .panel {
+      position: fixed; right: 8px; left: 8px; top: 56px; z-index: 2147483647;
+      max-height: calc(100dvh - 170px); overflow-y: auto;
+      background: #221735; color: #f3edff; border: 1px solid #3a2456; border-radius: 14px;
+      padding: 12px 14px; pointer-events: auto;
+      font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      box-shadow: 0 12px 40px rgba(0,0,0,.55);
+    }
+    @media (min-width: 520px) { .panel { left: auto; width: 380px; } }
+    .head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+    .head strong { font-size: 16px; }
+    h3 { font-size: 14px; margin: 14px 0 6px; }
+    p { margin: 4px 0; }
+    .hint { color: #b9a8d9; font-size: 12.5px; }
+    .pill { font-size: 12px; font-weight: 700; padding: 2px 9px; border-radius: 999px; background: rgba(255,184,77,.18); color: #ffb84d; }
+    .pill.ok { background: rgba(81,216,138,.18); color: #51d88a; }
+    .pill.bad { background: rgba(229,83,107,.18); color: #e5536b; }
+    input[type="search"], input[type="file"], select {
+      width: 100%; margin: 6px 0; padding: 8px 10px; border-radius: 10px;
+      border: 1px solid #3a2456; background: #180f28; color: #f3edff;
+    }
+    select { width: auto; margin-left: auto; }
+    .btn {
+      font-weight: 700; border-radius: 8px; border: 1px solid transparent; padding: 5px 10px;
+      cursor: pointer; background: #7c4dff; color: #fff; font-size: 12.5px;
+    }
+    .btn:disabled { opacity: .45; cursor: not-allowed; }
+    .btn-ghost { background: transparent; border-color: #3a2456; color: #b9a8d9; }
+    .btn-danger { background: rgba(229,83,107,.16); color: #e5536b; border-color: rgba(229,83,107,.5); }
+    .btn-wide { width: 100%; padding: 9px 14px; font-size: 14px; margin-top: 8px; }
+    .btn-wide.armed { background: #e5536b; }
+    ul { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+    .row-item {
+      display: flex; align-items: center; gap: 8px; background: #180f28;
+      border: 1px solid #3a2456; border-radius: 10px; padding: 7px 10px;
+    }
+    .pname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .self { color: #51d88a; font-size: 11px; font-weight: 700; }
+    .track-info div { display: flex; justify-content: space-between; gap: 12px; margin: 3px 0; }
+    .track-info dt { color: #b9a8d9; }
+    .track-info dd { margin: 0; font-weight: 700; text-align: right; }
+    label.toggle { display: flex; gap: 8px; align-items: flex-start; padding: 5px 0; cursor: pointer; }
+    label.toggle input { margin-top: 3px; accent-color: #7c4dff; width: 16px; height: 16px; }
+    .status { min-height: 18px; font-size: 13px; font-weight: 600; margin-top: 10px; }
+    .status.ok { color: #51d88a; }
+    .status.err { color: #e5536b; }
+    .preview { margin-top: 8px; padding: 10px; border: 1px dashed #a06bff; border-radius: 10px; background: rgba(160,107,255,.1); }
+  `;
+
+  const host = document.createElement('div');
+  host.id = 'hiraexport-host';
+  host.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;z-index:2147483647;pointer-events:none;';
+  (document.documentElement || document.body).append(host);
+  const root = host.attachShadow({ mode: 'open' });
+  root.innerHTML =
+    '<style>' + STYLE + '</style>' +
+    '<button class="fab" id="fab" type="button" aria-label="Hiraexport">H</button>' +
+    '<div class="panel" id="panel" hidden>' +
+      '<div class="head"><strong>Hiraexport</strong>' +
+        '<span><span class="pill" id="conn">memeriksa…</span> ' +
+        '<button class="btn btn-ghost" id="close" type="button">Tutup</button></span></div>' +
+      '<p class="hint" id="bridgeHint">Memuat…</p>' +
+
+      '<h3>Player di world</h3>' +
+      '<input type="search" id="search" placeholder="Cari nama player…" aria-label="Cari nama player">' +
+      '<button class="btn btn-ghost" id="refresh" type="button">↻ Refresh</button>' +
+      '<ul id="playerList"></ul>' +
+      '<p class="hint" id="playerEmpty" hidden>Belum ada player terdeteksi. Berjalanlah ke area yang ramai, lalu Refresh.</p>' +
+
+      '<div id="trackCard" hidden>' +
+        '<h3>Melacak: <span id="trackName">-</span> ' +
+          '<button class="btn btn-danger" id="stopTrack" type="button">Stop</button></h3>' +
+        '<dl class="track-info">' +
+          '<div><dt>Posisi</dt><dd id="trackPos">-</dd></div>' +
+          '<div><dt>Jarak dari kamu</dt><dd id="trackDist">-</dd></div>' +
+          '<div><dt>Arah</dt><dd id="trackDir">-</dd></div>' +
+          '<div><dt>Terakhir diperbarui</dt><dd id="trackUpd">-</dd></div>' +
+        '</dl></div>' +
+
+      '<h3>Import .ptc ke karakterku</h3>' +
+      '<input type="file" id="file" accept=".ptc,text/plain" aria-label="File .ptc">' +
+      '<div class="preview" id="preview" hidden><p><strong id="impName">-</strong></p><p class="hint" id="impMeta">-</p></div>' +
+      '<button class="btn btn-wide" id="apply" type="button" disabled>Terapkan ke karakterku</button>' +
+      '<p class="hint">Penerapan bertahap di dalam world. Simpan dari editor karakter bila ingin permanen.</p>' +
+
+      '<h3>Keamanan &amp; privasi</h3>' +
+      '<label class="toggle"><input type="checkbox" id="setExport" checked> Izinkan export .ptc</label>' +
+      '<label class="toggle"><input type="checkbox" id="setApply" checked> Izinkan import / menerapkan .ptc</label>' +
+      '<label class="toggle"><input type="checkbox" id="setTracking" checked> Izinkan tracking posisi</label>' +
+      '<label class="toggle">Jeda antar tahap penerapan' +
+        '<select id="setPace" aria-label="Jeda antar tahap penerapan">' +
+          '<option value="0">Instan (0 ms)</option>' +
+          '<option value="450">Normal (450 ms)</option>' +
+          '<option value="900">Lambat (900 ms)</option>' +
+        '</select></label>' +
+      '<p class="hint">100% offline. Posisi tidak pernah disimpan. Gunakan tombol ikon extension di toolbar desktop untuk panel samping penuh (termasuk Library lokal).</p>' +
+      '<p class="status" id="status" role="status"></p>' +
+    '</div>';
+
+  const $ = (id) => root.getElementById(id);
+  const els = {
+    fab: $('fab'), panel: $('panel'), close: $('close'), conn: $('conn'),
+    bridgeHint: $('bridgeHint'), search: $('search'), refresh: $('refresh'),
+    playerList: $('playerList'), playerEmpty: $('playerEmpty'),
+    trackCard: $('trackCard'), trackName: $('trackName'), trackPos: $('trackPos'),
+    trackDist: $('trackDist'), trackDir: $('trackDir'), trackUpd: $('trackUpd'),
+    stopTrack: $('stopTrack'), file: $('file'), preview: $('preview'),
+    impName: $('impName'), impMeta: $('impMeta'), apply: $('apply'),
+    setExport: $('setExport'), setApply: $('setApply'), setTracking: $('setTracking'),
+    setPace: $('setPace'), status: $('status')
+  };
+
+  const SETTINGS_KEY = 'hiraexportSettings';
+  const LIBRARY_KEY = 'hiraexportLibrary';
+  const settings = { allowExport: true, allowApply: true, allowTracking: true, paceMs: 450 };
+  let players = [];
+  let trackedId = null;
+  let previousDistance = null;
+  let pendingImport = null;
+  let applyArmedUntil = 0;
+  let open = false;
+
+  function setStatus(text, kind) {
+    els.status.textContent = text || '';
+    els.status.className = 'status' + (kind ? ' ' + kind : '');
+  }
+
+  function setConn(text, kind) {
+    els.conn.textContent = text;
+    els.conn.className = 'pill' + (kind ? ' ' + kind : '');
+  }
+
+  /* settings (shared storage with the side panel; content.js enforces) */
+  async function loadSettings() {
+    try {
+      const items = await chrome.storage.local.get({ [SETTINGS_KEY]: null });
+      const saved = items?.[SETTINGS_KEY];
+      if (saved && typeof saved === 'object') {
+        for (const key of ['allowExport', 'allowApply', 'allowTracking']) {
+          if (typeof saved[key] === 'boolean') settings[key] = saved[key];
+        }
+        if (Number.isFinite(saved.paceMs)) {
+          settings.paceMs = Math.min(1000, Math.max(0, Math.round(saved.paceMs)));
+        }
+      }
+    } catch { /* keep defaults */ }
+    syncSettingInputs();
+    renderPlayers();
+  }
+
+  async function saveSettings() {
+    syncSettingsFromInputs();
+    try {
+      await chrome.storage.local.set({ [SETTINGS_KEY]: { ...settings } });
+    } catch { /* ignore */ }
+    if (!settings.allowTracking) stopTracking();
+    els.apply.disabled = !pendingImport || !settings.allowApply;
+    renderPlayers();
+  }
+
+  function syncSettingInputs() {
+    els.setExport.checked = settings.allowExport;
+    els.setApply.checked = settings.allowApply;
+    els.setTracking.checked = settings.allowTracking;
+    els.setPace.value = String(settings.paceMs);
+  }
+
+  function syncSettingsFromInputs() {
+    settings.allowExport = els.setExport.checked;
+    settings.allowApply = els.setApply.checked;
+    settings.allowTracking = els.setTracking.checked;
+    settings.paceMs = Math.min(1000, Math.max(0, Number(els.setPace.value) || 0));
+  }
+
+  async function addToLibrary(name, ptcText) {
+    try {
+      const items = await chrome.storage.local.get({ [LIBRARY_KEY]: [] });
+      const current = Array.isArray(items?.[LIBRARY_KEY]) ? items[LIBRARY_KEY] : [];
+      const entry = {
+        id: crypto.randomUUID(),
+        name: ptc.sanitizeName(name),
+        ptcText: String(ptcText).slice(0, ptc.MAX_PTC_TEXT),
+        savedAt: Date.now()
+      };
+      if (!ptc.isPtcText(entry.ptcText)) return;
+      const next = [entry, ...current.filter((e) => e?.ptcText !== entry.ptcText)].slice(0, 20);
+      await chrome.storage.local.set({ [LIBRARY_KEY]: next });
+    } catch { /* library is a convenience; download already happened */ }
+  }
+
+  function downloadText(filename, text) {
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/octet-stream' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = ptc.safeFilename(filename);
+    document.documentElement.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
+  function makeButton(label, className, onClick) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = className;
+    btn.textContent = label;
+    btn.addEventListener('click', onClick);
+    return btn;
+  }
+
+  function renderPlayers() {
+    els.playerList.replaceChildren();
+    const q = els.search.value.trim().toLowerCase();
+    const visible = q ? players.filter((p) => p.name.toLowerCase().includes(q)) : players;
+    els.playerEmpty.hidden = visible.length > 0;
+    for (const player of visible) {
+      const li = document.createElement('li');
+      li.className = 'row-item';
+      const name = document.createElement('span');
+      name.className = 'pname';
+      name.textContent = player.name;
+      li.append(name);
+      if (player.isSelf) {
+        const badge = document.createElement('span');
+        badge.className = 'self';
+        badge.textContent = 'KAMU';
+        li.append(badge);
+      }
+      const isTracked = trackedId === player.id;
+      const trackBtn = makeButton(isTracked ? 'Stop' : 'Track', 'btn ' + (isTracked ? 'btn-danger' : 'btn-ghost'), () => {
+        if (isTracked) stopTracking();
+        else startTracking(player);
+      });
+      trackBtn.disabled = !settings.allowTracking && !isTracked;
+      li.append(trackBtn);
+      const exportBtn = makeButton('.ptc', 'btn', () => void exportPlayer(player.id));
+      exportBtn.disabled = !settings.allowExport;
+      exportBtn.title = 'Unduh skin player ini sebagai .ptc';
+      li.append(exportBtn);
+      els.playerList.append(li);
+    }
+  }
+
+  async function refreshPlayers() {
+    try {
+      const result = await api.handle('listPlayers', {});
+      players = Array.isArray(result?.players) ? result.players : [];
+      setConn('terhubung', 'ok');
+      els.bridgeHint.textContent = players.length
+        ? `${players.length} player terdeteksi. Klik Track untuk mengikuti posisi, atau .ptc untuk mengunduh skin.`
+        : 'Terhubung, tetapi belum ada player. Berjalanlah ke area ramai lalu Refresh.';
+    } catch {
+      players = [];
+      setConn('menunggu…', '');
+      els.bridgeHint.textContent = 'Bridge belum merespons. Muat ulang tab game (F5) lalu buka panel ini lagi.';
+    }
+    renderPlayers();
+  }
+
+  async function exportPlayer(id) {
+    if (!settings.allowExport) {
+      setStatus('Export dinonaktifkan di pengaturan keamanan.', 'err');
+      return;
+    }
+    setStatus('Mengambil skin player…');
+    try {
+      const result = await api.handle('exportPtc', { id });
+      if (!result?.ok) {
+        setStatus(
+          result?.error === 'look-not-captured'
+            ? 'Skin belum terbaca client. Dekati/klik playernya di game lalu coba lagi.'
+            : 'Gagal mengexport skin: ' + (result?.error || 'tidak diketahui'),
+          'err'
+        );
+        return;
+      }
+      downloadText(result.filename, result.ptcText);
+      void addToLibrary(result.name, result.ptcText);
+      setStatus(`Skin "${result.name}" diunduh sebagai .ptc.`, 'ok');
+    } catch {
+      setStatus('Gagal mengambil skin. Coba muat ulang tab game.', 'err');
+    }
+  }
+
+  function startTracking(player) {
+    if (!settings.allowTracking) {
+      setStatus('Tracking dinonaktifkan di pengaturan keamanan.', 'err');
+      return;
+    }
+    trackedId = player.id;
+    previousDistance = null;
+    els.trackCard.hidden = false;
+    els.trackName.textContent = player.name;
+    els.trackPos.textContent = 'memperbarui…';
+    els.trackDist.textContent = '-';
+    els.trackDir.textContent = '-';
+    renderPlayers();
+    void pollPosition();
+  }
+
+  function stopTracking() {
+    trackedId = null;
+    previousDistance = null;
+    els.trackCard.hidden = true;
+    renderPlayers();
+  }
+
+  function formatCoord(v) {
+    return Number.isFinite(v) ? String(Math.round(v * 10) / 10) : '-';
+  }
+
+  async function pollPosition() {
+    if (!open || !trackedId) return;
+    try {
+      const result = await api.handle('position', { id: trackedId });
+      if (!open || !trackedId) return;
+      const target = result?.target;
+      const self = result?.self;
+      if (!result?.found || !target) {
+        els.trackPos.textContent = 'tidak lagi terdeteksi (di luar area yang dimuat client)';
+        els.trackDist.textContent = '-';
+        els.trackDir.textContent = '-';
+      } else {
+        els.trackPos.textContent = target.precision === 'exact'
+          ? `X ${formatCoord(target.x)} • Y ${formatCoord(target.y)}`
+          : target.precision === 'region'
+            ? `area region X ${target.x}, Y ${target.y} (koordinat exact belum tersedia)`
+            : 'posisi tidak terbaca dari client';
+        if (target.precision === 'exact' && self && self.precision === 'exact') {
+          const dist = geo.distance(self, target);
+          const trend = geo.trend(previousDistance, dist);
+          previousDistance = dist;
+          els.trackDist.textContent = dist === null ? '-' : `${Math.round(dist)} unit${trend === 'closer' ? ' ↓ mendekat' : trend === 'farther' ? ' ↑ menjauh' : ''}`;
+          els.trackDir.textContent = geo.compass(self, target) || '-';
+        } else {
+          els.trackDist.textContent = 'tidak tersedia (butuh koordinat exact)';
+          els.trackDir.textContent = '-';
+        }
+      }
+      els.trackUpd.textContent = new Date().toLocaleTimeString('id-ID');
+    } catch {
+      if (open && trackedId) els.trackPos.textContent = 'gagal memperbarui posisi…';
+    }
+  }
+
+  function toyDtoFromDecoded(decoded) {
+    if (decoded.toy === null || decoded.toy === undefined) return null;
+    if (typeof decoded.toy === 'number') return { kind: 'id', value: decoded.toy };
+    return { kind: 'custom', lookBase64: ptc.bytesToBase64(decoded.toy) };
+  }
+
+  function describeToy(decoded) {
+    if (decoded.toy === null || decoded.toy === undefined) return 'tanpa toy/item';
+    if (typeof decoded.toy === 'number') return `toy id ${decoded.toy}`;
+    return 'custom toy (plush)';
+  }
+
+  async function onFileChosen() {
+    const file = els.file.files?.[0];
+    pendingImport = null;
+    els.preview.hidden = true;
+    els.apply.disabled = true;
+    disarmApply();
+    if (!file) return;
+    if (file.size > ptc.MAX_PTC_TEXT) {
+      setStatus('File terlalu besar untuk .ptc yang valid.', 'err');
+      return;
+    }
+    let text;
+    try {
+      text = await file.text();
+    } catch {
+      setStatus('Tidak bisa membaca file yang dipilih.', 'err');
+      return;
+    }
+    try {
+      pendingImport = ptc.decodePtc(text);
+    } catch (err) {
+      setStatus('File .ptc tidak valid: ' + err.message, 'err');
+      return;
+    }
+    els.impName.textContent = pendingImport.name;
+    els.impMeta.textContent =
+      `versi look ${pendingImport.version} • ${ptc.bytesOf(pendingImport.look)?.length || 0} bytes • ${describeToy(pendingImport)}`;
+    els.preview.hidden = false;
+    els.apply.disabled = !settings.allowApply;
+    setStatus('File .ptc valid. Klik "Terapkan ke karakterku" dua kali untuk konfirmasi.', 'ok');
+  }
+
+  function disarmApply() {
+    applyArmedUntil = 0;
+    els.apply.classList.remove('armed');
+    els.apply.textContent = 'Terapkan ke karakterku';
+  }
+
+  async function onApplyClicked() {
+    if (!pendingImport) return;
+    if (!settings.allowApply) {
+      setStatus('Import/apply dinonaktifkan di pengaturan keamanan.', 'err');
+      return;
+    }
+    const now = Date.now();
+    if (now > applyArmedUntil) {
+      applyArmedUntil = now + 5000;
+      els.apply.classList.add('armed');
+      els.apply.textContent = 'Klik lagi untuk menerapkan ke karakterku';
+      setStatus('Konfirmasi: klik sekali lagi dalam 5 detik.', 'err');
+      return;
+    }
+    disarmApply();
+    els.apply.disabled = true;
+    setStatus(`Menerapkan bertahap (jeda antar tahap ${settings.paceMs} ms)…`);
+    try {
+      const result = await api.handle('apply', {
+        lookBase64: ptc.bytesToBase64(pendingImport.look),
+        toy: toyDtoFromDecoded(pendingImport),
+        paceMs: settings.paceMs
+      });
+      if (result?.ok) {
+        void addToLibrary(pendingImport.name, ptc.encodePtc({
+          name: pendingImport.name,
+          look: pendingImport.look,
+          toy: pendingImport.toy
+        }));
+        setStatus('Skin diterapkan ke karaktermu di dalam world. Simpan dari editor karakter bila ingin permanen.', 'ok');
+        void refreshPlayers();
+      } else {
+        setStatus('Penerapan gagal: ' + (result?.error || 'tidak diketahui') + '. Pastikan kamu berada di dalam world.', 'err');
+      }
+    } catch {
+      setStatus('Gagal menerapkan skin.', 'err');
+    } finally {
+      els.apply.disabled = !pendingImport || !settings.allowApply;
+    }
+  }
+
+  function setOpen(next) {
+    open = next;
+    els.panel.hidden = !next;
+    if (!next) {
+      stopTracking(); // no polling at all while the panel is closed
+      return;
+    }
+    void loadSettings();
+    void refreshPlayers();
+  }
+
+  els.fab.addEventListener('click', (event) => {
+    event.stopPropagation();
+    setOpen(!open);
+  });
+  els.close.addEventListener('click', () => setOpen(false));
+  els.refresh.addEventListener('click', () => void refreshPlayers());
+  els.search.addEventListener('input', renderPlayers);
+  els.stopTrack.addEventListener('click', stopTracking);
+  els.file.addEventListener('change', () => void onFileChosen());
+  els.apply.addEventListener('click', () => void onApplyClicked());
+  els.setExport.addEventListener('change', () => void saveSettings());
+  els.setApply.addEventListener('change', () => void saveSettings());
+  els.setTracking.addEventListener('change', () => void saveSettings());
+  els.setPace.addEventListener('change', () => void saveSettings());
+
+  // Keep game keyboard controls from firing while typing in the panel,
+  // and keep clicks on the panel from falling through to the game.
+  for (const type of ['keydown', 'keyup', 'pointerdown', 'mousedown', 'touchstart']) {
+    els.panel.addEventListener(type, (event) => event.stopPropagation());
+  }
+
+  setInterval(() => {
+    if (!open || document.hidden) return;
+    void refreshPlayers();
+  }, 3000);
+  setInterval(() => {
+    if (!open || document.hidden || !trackedId) return;
+    void pollPosition();
+  }, 750);
+  setInterval(() => {
+    if (applyArmedUntil && Date.now() > applyArmedUntil) disarmApply();
+  }, 1000);
+
+  void loadSettings();
+})();

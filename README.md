@@ -19,7 +19,10 @@ Extension browser (Chrome/Chromium, Manifest V3) untuk **export dan import skin 
 
 ### Di HP (mobile)
 
-Side panel hanya ada di Chrome desktop. Di HP, UI-nya adalah **tombol "H" melayang** di kanan bawah halaman game (dibuat `content/inpage-ui.js` dengan Shadow DOM) — klik tombol itu untuk membuka panel yang sama: daftar player, Track, export `.ptc`, dan import/apply. Syaratnya browser HP kamu mendukung extension (Chrome Android versi baru menampilkan extension lewat menu ⋮ bila tersedia; browser berbasis Chromium lain / Firefox Android juga bisa). Browser yang sama sekali tidak mendukung extension tidak bisa menjalankan extension apa pun.
+Penting: **Chrome Android standar sama sekali tidak mendukung extension** (tidak bisa install, tidak ada load-unpacked, tidak ada content script) — extension apa pun, termasuk Hiraexport, tidak akan berjalan di sana dan UI-nya tidak akan muncul. Ada dua jalur resmi:
+
+- **Desktop**: extension seperti biasa (side panel + tombol "H" melayang di game).
+- **HP/Android**: pakai **edisi userscript** `hiraexport.user.js` di root repo. Pasang browser yang mendukung userscript + extension manager, misalnya **Firefox Android** atau **Edge Android** + **Tampermonkey/Violentmonkey** dari store browser itu, lalu import file `.user.js` tersebut (buka file-nya, manager akan menawarkan install). Buka pony.town — tombol **"H" melayang** muncul di kanan bawah dan membuka panel yang sama. File ini di-generate dari source extension yang sama oleh `scripts/build-userscript.py` (regenerate setiap ada perubahan, ikut langkah di bagian Paket ZIP).
 
 ### Export skin player lain → `.ptc`
 1. Di panel, daftar **Player di world** terisi otomatis (refresh tiap 3 detik selama panel terbuka) — atau klik **↻ Refresh**.
@@ -113,6 +116,7 @@ File **`hiraexport.zip`** di root repo adalah paket extension siap extract → *
 ```bash
 python3 scripts/package-zip.py   # menghasilkan hiraexport.zip yang deterministik
 git add -A && git commit -m "..." # zip ikut ter-commit
+python3 scripts/build-userscript.py # + hiraexport.user.js ikut diregenerasi & ter-commit untuk edisi HP
 ```
 
 Struktur repo:
@@ -127,7 +131,9 @@ shared/ptc.js / shared/geo.js
 assets/icons/
 tests/ptc.test.js / geo.test.js
 scripts/package-zip.py     # regenerasi hiraexport.zip (jalankan setiap perubahan)
+scripts/build-userscript.py # regenerasi hiraexport.user.js untuk HP/userscript manager
 hiraexport.zip             # paket extension siap load (selalu ikut ter-commit)
+hiraexport.user.js         # edisi userscript untuk HP (selalu ikut ter-commit)
 ```
 
 ## Lisensi
