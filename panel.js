@@ -21,6 +21,11 @@
     bridge: $('bridgeStatus'),
     refresh: $('refreshPlayers'),
     search: $('playerSearch'),
+    playerSelect: $('playerSelect'),
+    selectedActions: $('selectedActions'),
+    selectedName: $('selectedName'),
+    trackSelected: $('trackSelected'),
+    exportSelected: $('exportSelected'),
     playerList: $('playerList'),
     playerEmpty: $('playerListEmpty'),
     trackingCard: $('trackingCard'),
@@ -52,6 +57,8 @@
   const settings = { allowExport: true, allowApply: true, allowTracking: true, paceMs: 450 };
   let library = [];
   let players = [];
+  let selectedId = null;
+  let lastSelectSignature = '';
   let trackedId = null;
   let trackedName = '';
   let previousDistance = null;
@@ -207,13 +214,57 @@
     return btn;
   }
 
+  function selectedPlayer() {
+    return players.find((p) => p.id === selectedId) || null;
+  }
+
+  function renderSelected() {
+    const player = selectedPlayer();
+    els.selectedActions.hidden = !player;
+    if (!player) return;
+    els.selectedName.textContent = player.name + (player.isSelf ? ' (kamu)' : '');
+    const isTracked = trackedId === player.id;
+    els.trackSelected.textContent = isTracked ? 'Stop tracking' : 'Track';
+    els.trackSelected.disabled = !settings.allowTracking && !isTracked;
+    els.exportSelected.disabled = !settings.allowExport;
+  }
+
+  function syncPlayerSelect() {
+    if (selectedId && !players.some((p) => p.id === selectedId)) {
+      selectedId = trackedId && players.some((p) => p.id === trackedId) ? trackedId : null;
+    }
+    const signature = players.map((p) => `${p.id}:${p.name}:${p.isSelf ? 1 : 0}`).join('|');
+    if (signature !== lastSelectSignature) {
+      lastSelectSignature = signature;
+      els.playerSelect.replaceChildren();
+      const placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = players.length ? '— Pilih player —' : '— Belum ada player terdeteksi —';
+      els.playerSelect.append(placeholder);
+      for (const player of players) {
+        const option = document.createElement('option');
+        option.value = player.id;
+        option.textContent = player.name + (player.isSelf ? ' (kamu)' : '');
+        els.playerSelect.append(option);
+      }
+    }
+    els.playerSelect.value = selectedId || '';
+    renderSelected();
+  }
+
+  function selectPlayer(id) {
+    selectedId = id || null;
+    renderPlayers();
+  }
+
   function renderPlayers() {
     els.playerList.replaceChildren();
     const visible = filteredPlayers();
     els.playerEmpty.hidden = visible.length > 0;
     for (const player of visible) {
       const li = document.createElement('li');
-      li.className = 'player-row';
+      li.className = 'player-row' + (player.id === selectedId ? ' selected' : '');
+      li.addEventListener('click', () => selectPlayer(player.id));
 
       const name = document.createElement('span');
       name.className = 'player-name';
@@ -242,6 +293,7 @@
 
       els.playerList.append(li);
     }
+    syncPlayerSelect();
   }
 
   async function refreshPlayers() {
@@ -305,6 +357,7 @@
       return;
     }
     trackedId = player.id;
+    selectedId = player.id;
     trackedName = player.name;
     previousDistance = null;
     els.trackingCard.hidden = false;
@@ -523,6 +576,16 @@
   /* ---------------- wiring ---------------- */
 
   els.refresh.addEventListener('click', () => void refreshPlayers());
+  els.playerSelect.addEventListener('change', () => selectPlayer(els.playerSelect.value || null));
+  els.trackSelected.addEventListener('click', () => {
+    const player = selectedPlayer();
+    if (!player) return;
+    if (trackedId === player.id) stopTracking();
+    else startTracking(player);
+  });
+  els.exportSelected.addEventListener('click', () => {
+    if (selectedId) void exportPlayer(selectedId);
+  });
   els.search.addEventListener('input', renderPlayers);
   els.stopTracking.addEventListener('click', stopTracking);
   els.file.addEventListener('change', () => void onFileChosen());
@@ -546,7 +609,7 @@
   setInterval(() => {
     if (document.hidden) return;
     void refreshPlayers();
-  }, 3000);
+  }, 2000);
   setInterval(() => {
     if (document.hidden || !trackedId) return;
     void pollPosition();

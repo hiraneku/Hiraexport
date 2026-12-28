@@ -75,6 +75,9 @@
     }
     .pname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .self { color: #51d88a; font-size: 11px; font-weight: 700; }
+    .selected-actions { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+    .row-item { cursor: pointer; }
+    .row-item.selected { border-color: #a06bff; }
     .track-info div { display: flex; justify-content: space-between; gap: 12px; margin: 3px 0; }
     .track-info dt { color: #b9a8d9; }
     .track-info dd { margin: 0; font-weight: 700; text-align: right; }
@@ -101,8 +104,16 @@
       '<p class="hint" id="bridgeHint">Memuat…</p>' +
 
       '<h3>Player di world</h3>' +
-      '<input type="search" id="search" placeholder="Cari nama player…" aria-label="Cari nama player">' +
+      '<label for="playerSelect">Pilih player</label>' +
+      '<select id="playerSelect" aria-label="Pilih player"><option value="">— Pilih player —</option></select>' +
+      '<div class="selected-actions" id="selectedActions" hidden>' +
+        '<span class="pname" id="selectedName"></span>' +
+        '<button class="btn btn-ghost" id="trackSelected" type="button">Track</button>' +
+        '<button class="btn" id="exportSelected" type="button">.ptc</button>' +
+      '</div>' +
+      '<input type="search" id="search" placeholder="Filter nama (opsional)…" aria-label="Filter nama player (opsional)">' +
       '<button class="btn btn-ghost" id="refresh" type="button">↻ Refresh</button>' +
+      '<p class="hint">Pilih dari daftar — tidak perlu mengetik nama. Daftar diperbarui otomatis tiap 2 detik.</p>' +
       '<ul id="playerList"></ul>' +
       '<p class="hint" id="playerEmpty" hidden>Belum ada player terdeteksi. Berjalanlah ke area yang ramai, lalu Refresh.</p>' +
 
@@ -141,6 +152,9 @@
     fab: $('fab'), panel: $('panel'), close: $('close'), conn: $('conn'),
     bridgeHint: $('bridgeHint'), search: $('search'), refresh: $('refresh'),
     playerList: $('playerList'), playerEmpty: $('playerEmpty'),
+    playerSelect: $('playerSelect'), selectedActions: $('selectedActions'),
+    selectedName: $('selectedName'), trackSelected: $('trackSelected'),
+    exportSelected: $('exportSelected'),
     trackCard: $('trackCard'), trackName: $('trackName'), trackPos: $('trackPos'),
     trackDist: $('trackDist'), trackDir: $('trackDir'), trackUpd: $('trackUpd'),
     stopTrack: $('stopTrack'), file: $('file'), preview: $('preview'),
@@ -153,6 +167,8 @@
   const LIBRARY_KEY = 'hiraexportLibrary';
   const settings = { allowExport: true, allowApply: true, allowTracking: true, paceMs: 450 };
   let players = [];
+  let selectedId = null;
+  let lastSelectSignature = '';
   let trackedId = null;
   let previousDistance = null;
   let pendingImport = null;
@@ -247,6 +263,49 @@
     return btn;
   }
 
+  function selectedPlayer() {
+    return players.find((p) => p.id === selectedId) || null;
+  }
+
+  function renderSelected() {
+    const player = selectedPlayer();
+    els.selectedActions.hidden = !player;
+    if (!player) return;
+    els.selectedName.textContent = player.name + (player.isSelf ? ' (kamu)' : '');
+    const isTracked = trackedId === player.id;
+    els.trackSelected.textContent = isTracked ? 'Stop tracking' : 'Track';
+    els.trackSelected.disabled = !settings.allowTracking && !isTracked;
+    els.exportSelected.disabled = !settings.allowExport;
+  }
+
+  function syncPlayerSelect() {
+    if (selectedId && !players.some((p) => p.id === selectedId)) {
+      selectedId = trackedId && players.some((p) => p.id === trackedId) ? trackedId : null;
+    }
+    const signature = players.map((p) => `${p.id}:${p.name}:${p.isSelf ? 1 : 0}`).join('|');
+    if (signature !== lastSelectSignature) {
+      lastSelectSignature = signature;
+      els.playerSelect.replaceChildren();
+      const placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = players.length ? '— Pilih player —' : '— Belum ada player terdeteksi —';
+      els.playerSelect.append(placeholder);
+      for (const player of players) {
+        const option = document.createElement('option');
+        option.value = player.id;
+        option.textContent = player.name + (player.isSelf ? ' (kamu)' : '');
+        els.playerSelect.append(option);
+      }
+    }
+    els.playerSelect.value = selectedId || '';
+    renderSelected();
+  }
+
+  function selectPlayer(id) {
+    selectedId = id || null;
+    renderPlayers();
+  }
+
   function renderPlayers() {
     els.playerList.replaceChildren();
     const q = els.search.value.trim().toLowerCase();
@@ -254,7 +313,8 @@
     els.playerEmpty.hidden = visible.length > 0;
     for (const player of visible) {
       const li = document.createElement('li');
-      li.className = 'row-item';
+      li.className = 'row-item' + (player.id === selectedId ? ' selected' : '');
+      li.addEventListener('click', () => selectPlayer(player.id));
       const name = document.createElement('span');
       name.className = 'pname';
       name.textContent = player.name;
@@ -278,6 +338,7 @@
       li.append(exportBtn);
       els.playerList.append(li);
     }
+    syncPlayerSelect();
   }
 
   async function refreshPlayers() {
@@ -327,6 +388,7 @@
       return;
     }
     trackedId = player.id;
+    selectedId = player.id;
     previousDistance = null;
     els.trackCard.hidden = false;
     els.trackName.textContent = player.name;
@@ -490,6 +552,16 @@
   });
   els.close.addEventListener('click', () => setOpen(false));
   els.refresh.addEventListener('click', () => void refreshPlayers());
+  els.playerSelect.addEventListener('change', () => selectPlayer(els.playerSelect.value || null));
+  els.trackSelected.addEventListener('click', () => {
+    const player = selectedPlayer();
+    if (!player) return;
+    if (trackedId === player.id) stopTracking();
+    else startTracking(player);
+  });
+  els.exportSelected.addEventListener('click', () => {
+    if (selectedId) void exportPlayer(selectedId);
+  });
   els.search.addEventListener('input', renderPlayers);
   els.stopTrack.addEventListener('click', stopTracking);
   els.file.addEventListener('change', () => void onFileChosen());
@@ -508,7 +580,7 @@
   setInterval(() => {
     if (!open || document.hidden) return;
     void refreshPlayers();
-  }, 3000);
+  }, 2000);
   setInterval(() => {
     if (!open || document.hidden || !trackedId) return;
     void pollPosition();

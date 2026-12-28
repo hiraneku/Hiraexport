@@ -131,6 +131,9 @@ input[type="file"]::file-selector-button {
   padding: 7px 10px;
 }
 .player-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.selected-actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.player-row { cursor: pointer; }
+.player-row.selected { border-color: var(--accent); }
 .self-badge { color: var(--ok); font-size: 11px; font-weight: 700; }
 .library-row .meta { display: block; color: var(--muted); font-size: 11.5px; }
 
