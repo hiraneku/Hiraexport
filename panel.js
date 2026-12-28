@@ -20,8 +20,6 @@
     connection: $('connectionStatus'),
     bridge: $('bridgeStatus'),
     refresh: $('refreshPlayers'),
-    search: $('playerSearch'),
-    playerSelect: $('playerSelect'),
     selectedActions: $('selectedActions'),
     selectedName: $('selectedName'),
     trackSelected: $('trackSelected'),
@@ -59,6 +57,7 @@
   let library = [];
   let players = [];
   let selectedId = null;
+  let selectedPlayerObj = null;
   let lastSelectSignature = '';
   let trackedId = null;
   let trackedName = '';
@@ -153,7 +152,7 @@
       await chrome.storage.local.set({ [SETTINGS_KEY]: { ...settings } });
     } catch { /* ignore */ }
     if (!settings.allowTracking) stopTracking();
-    renderPlayers();
+    renderSelected();
   }
 
   async function saveLibrary() {
@@ -204,11 +203,6 @@
 
   /* ---------------- player list ---------------- */
 
-  function filteredPlayers() {
-    const q = els.search.value.trim().toLowerCase();
-    return q ? players.filter((p) => p.name.toLowerCase().includes(q)) : players;
-  }
-
   function makeButton(label, className, onClick) {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -219,72 +213,46 @@
   }
 
   function selectedPlayer() {
-    return players.find((p) => p.id === selectedId) || null;
+    return selectedPlayerObj;
   }
 
   function renderSelected() {
     const player = selectedPlayer();
     els.selectedActions.hidden = !player;
+    els.playerEmpty.hidden = Boolean(player);
     if (!player) return;
     els.selectedName.textContent = player.name + (player.isSelf ? ' (kamu)' : '');
     const isTracked = trackedId === player.id;
     els.trackSelected.textContent = isTracked ? 'Stop tracking' : 'Track';
-    els.trackSelected.disabled = !settings.allowTracking && !isTracked;
-    els.exportSelected.disabled = !settings.allowExport;
+    els.trackSelected.disabled = !player.id || (!settings.allowTracking && !isTracked);
+    els.exportSelected.disabled = !player.id || !settings.allowExport;
   }
 
-  function syncPlayerSelect() {
-    if (selectedId && !players.some((p) => p.id === selectedId)) {
-      selectedId = trackedId && players.some((p) => p.id === trackedId) ? trackedId : null;
-    }
-    const signature = players.map((p) => `${p.id}:${p.name}:${p.isSelf ? 1 : 0}`).join('|');
-    if (signature !== lastSelectSignature) {
-      lastSelectSignature = signature;
-      els.playerSelect.replaceChildren();
-      const placeholder = document.createElement('option');
-      placeholder.value = '';
-      placeholder.textContent = players.length ? '— Pilih player —' : '— Belum ada player terdeteksi —';
-      els.playerSelect.append(placeholder);
-      for (const player of players) {
-        const option = document.createElement('option');
-        option.value = player.id;
-        option.textContent = player.name + (player.isSelf ? ' (kamu)' : '');
-        els.playerSelect.append(option);
-      }
-    }
-    els.playerSelect.value = selectedId || '';
+  function selectPlayer(dto) {
+    selectedId = dto?.id || null;
+    selectedPlayerObj = dto ? {
+      id: dto.id || null,
+      name: dto.name || 'Pony',
+      isSelf: Boolean(dto.isSelf),
+      x: dto.x ?? null,
+      y: dto.y ?? null,
+      precision: dto.precision || 'unknown'
+    } : null;
     renderSelected();
   }
 
-  function selectPlayer(id) {
-    selectedId = id || null;
-    renderPlayers();
-  }
-
-  function renderPlayers() {
-    els.playerEmpty.hidden = players.length > 0 || Boolean(selectedId);
-    syncPlayerSelect();
-  }
-
   function applyClicked(dto) {
-    if (!dto || !dto.id) return;
-    if (!players.some((p) => p.id === dto.id)) {
-      players = [...players, {
-        id: dto.id,
-        name: dto.name || 'Pony',
-        isSelf: false,
-        x: dto.x ?? null,
-        y: dto.y ?? null,
-        precision: dto.precision || 'unknown'
-      }];
-    }
-    selectPlayer(dto.id);
+    if (!dto || (!dto.id && !dto.name)) return;
+    selectPlayer(dto);
   }
 
   async function pollClicked() {
     try {
       const r = await sendToContent('clicked', {});
       const c = r?.clicked;
+      if (!c && r?.debug) {
+        els.bridge.textContent = `Mode klik: game=${r.debug.gameFound ? 'terdeteksi' : 'tidak ditemukan'}, pp=${r.debug.pp ?? -1}, ps=${r.debug.ps ?? -1} — klik player di game sekarang.`;
+      }
       if (c && c.at > lastClickAt) {
         lastClickAt = c.at;
         applyClicked(c);
@@ -305,26 +273,21 @@
     }
   }
 
-  async function refreshPlayers() {
+  async function checkStatus() {
     if (busy) return;
     busy = true;
     try {
-      const result = await sendToContent('listPlayers', {});
-      players = Array.isArray(result?.players) ? result.players : [];
+      const result = await sendToContent('status', {});
+      setConnection('terhubung', 'ok');
       const clicked = result?.clicked;
       if (clicked && clicked.at > lastClickAt) {
         lastClickAt = clicked.at;
         applyClicked(clicked);
       }
-      setConnection('terhubung', 'ok');
-      els.bridge.textContent = players.length
-        ? `${players.length} player terdeteksi di area yang dimuat client. Klik Track untuk mengikuti posisi, atau .ptc untuk mengunduh skin.`
-        : 'Terhubung, tetapi belum ada player terdeteksi. Aktifkan mode klik lalu klik playernya di game, atau ke area ramai lalu Refresh.' +
-          (result?.debug ? ` Debug: game=${result.debug.gameFound ? 'terdeteksi' : 'tidak ditemukan'}, regions=${result.debug.regions}, tertangkap=${result.debug.knownCaptured}, pony-box=${result.debug.ponyBoxes ?? 0}, prov=${result.debug.providers ?? 0}, tests=${result.debug.tests ?? 0}, dom=${result.debug.domCtx ?? 0}, roots=${result.debug.roots ?? 0}, deep=${result.debug.deep ?? 0}, disc=${result.debug.disc ?? 0}, inj=${result.debug.inj ?? 0}, ek=${result.debug.ek ?? ''}, pp=${result.debug.pp ?? -1}, ps=${result.debug.ps ?? -1}.` : '');
-      renderPlayers();
+      els.bridge.textContent =
+        `Status bridge: game=${result.gameFound ? 'terdeteksi' : 'tidak ditemukan'}, regions=${result.regions}, terlihat=${result.players}, pp=${result.pp ?? -1}, ps=${result.ps ?? -1}` +
+        (result.clicked ? `, klik terakhir: ${result.clicked.name || result.clicked.id}` : '');
     } catch (err) {
-      players = [];
-      renderPlayers();
       if (err.message === 'no-pony-tab') {
         setConnection('tidak terhubung', 'bad');
         els.bridge.textContent = 'Tab Pony Town tidak ditemukan. Buka https://pony.town/ terlebih dahulu.';
@@ -380,7 +343,7 @@
     els.trackPosition.textContent = 'memperbarui…';
     els.trackDistance.textContent = '-';
     els.trackDirection.textContent = '-';
-    renderPlayers();
+    renderSelected();
     void pollPosition();
   }
 
@@ -389,7 +352,7 @@
     trackedName = '';
     previousDistance = null;
     els.trackingCard.hidden = true;
-    renderPlayers();
+    renderSelected();
   }
 
   async function pollPosition() {
@@ -522,7 +485,7 @@
           '. Simpan dari editor karakter bila ingin permanen.',
           'ok'
         );
-        void refreshPlayers();
+        void checkStatus();
       } else {
         setStatus('Penerapan gagal: ' + (result?.error || 'tidak diketahui') + '. Pastikan kamu sedang berada di dalam world (bukan di menu editor).', 'err');
       }
@@ -590,9 +553,8 @@
 
   /* ---------------- wiring ---------------- */
 
-  els.refresh.addEventListener('click', () => void refreshPlayers());
+  els.refresh.addEventListener('click', () => void checkStatus());
   els.clickModeBtn.addEventListener('click', () => setClickMode(!clickMode));
-  els.playerSelect.addEventListener('change', () => selectPlayer(els.playerSelect.value || null));
   els.trackSelected.addEventListener('click', () => {
     const player = selectedPlayer();
     if (!player) return;
@@ -602,7 +564,6 @@
   els.exportSelected.addEventListener('click', () => {
     if (selectedId) void exportPlayer(selectedId);
   });
-  els.search.addEventListener('input', renderPlayers);
   els.stopTracking.addEventListener('click', stopTracking);
   els.file.addEventListener('change', () => void onFileChosen());
   els.applyImport.addEventListener('click', () => void onApplyClicked());
@@ -623,10 +584,6 @@
   // Polling only while this panel is open & visible. No timers run after
   // the panel is closed, which also stops position polling entirely.
   setInterval(() => {
-    if (document.hidden) return;
-    void refreshPlayers();
-  }, 2000);
-  setInterval(() => {
     if (document.hidden || !trackedId) return;
     void pollPosition();
   }, 750);
@@ -634,5 +591,5 @@
     if (applyArmedUntil && Date.now() > applyArmedUntil) disarmApply();
   }, 1000);
 
-  void loadStored().then(() => void refreshPlayers());
+  void loadStored().then(() => void checkStatus());
 })();

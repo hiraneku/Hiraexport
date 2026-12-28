@@ -69,6 +69,8 @@
   let lastRootsCount = 0;
   let lastDeepVisited = 0;
   let deepState = null;
+  let deepSeedSignature = -1;
+  let deepReseedAt = 0;
   const discoveredEntities = new Map(); // id -> { entity, lastSeen } from deep search
   let lastClicked = null; // { pony, at } from bridge-side click listener
 
@@ -338,7 +340,10 @@
       '        }',
       '        if (!box) return;',
       '        var comp = compForEl(box);',
-      '        if (comp && comp.pony) W.__hiraexportClicked = { pony: comp.pony, at: Date.now() };',
+      '        var pony = comp && comp.pony ? comp.pony : null;',
+      "        var nameText = '';",
+      "        try { var nt = box.querySelector('.pony-box-name-text'); if (nt) nameText = nt.textContent || ''; } catch (e) {}",
+      "        if (pony || nameText.trim()) W.__hiraexportClicked = { pony: pony, name: nameText.trim(), at: Date.now() };",
       '      } catch (e) {}',
       '    }',
       "    try { document.addEventListener('pointerdown', onPointerDown, true); } catch (e) {}", 
@@ -348,7 +353,7 @@
       '      scanDom();',
       '      scanNg();',
       '      scanTestabilities();',
-      '      if (seeds.length >= 200 || tries > 160) clearInterval(iv);',
+      '      if (seeds.length >= 200 || tries > 64) clearInterval(iv);',
       '    }, 250);',
       "    W.__hiraexportStopPoller = function () { try { clearInterval(iv); } catch (e) {} try { document.removeEventListener('pointerdown', onPointerDown, true); } catch (e) {} };",
       '  } catch (e) {}',
@@ -848,47 +853,72 @@
     if (!pony || typeof pony !== 'object') return;
     const id = idString(pony);
     if (!id) return;
-    lastClicked = { pony, at: Date.now() };
+    lastClicked = { pony, name: ponyName(pony), at: Date.now() };
     knownPonies.set(id, { pony, lastSeen: Date.now() });
+  }
+  function setClickedName(name) {
+    if (typeof name !== 'string' || !name.trim()) return;
+    const clean = ptc.sanitizeName(name);
+    if (!clean) return;
+    lastClicked = { pony: null, name: clean, at: Date.now() };
   }
   function readClickedPony() {
     let best = lastClicked;
     try {
       const pub = pageWin().__hiraexportClicked;
-      if (pub && pub.pony && typeof pub.pony === 'object' && Number.isFinite(pub.at)) {
-        if (!best || pub.at > best.at) best = { pony: pub.pony, at: pub.at };
+      if (pub && typeof pub === 'object' && Number.isFinite(pub.at)) {
+        const pubPony = pub.pony && typeof pub.pony === 'object' && idString(pub.pony) ? pub.pony : null;
+        const pubName = typeof pub.name === 'string' && pub.name.trim() ? pub.name : null;
+        if ((pubPony || pubName) && (!best || pub.at > best.at)) {
+          best = { pony: pubPony, name: pubName || (pubPony ? ponyName(pubPony) : null), at: pub.at };
+        }
       }
     } catch { /* ignore */ }
-    if (!best || !idString(best.pony)) return null;
+    if (!best || (!idString(best.pony) && !best.name)) return null;
     if (Date.now() - best.at > 30 * 60 * 1000) return null;
     return best;
   }
   function clickedDto() {
     const rec = readClickedPony();
     if (!rec) return null;
-    const id = idString(rec.pony);
-    if (!id) return null;
-    let dto = null;
-    try {
-      const byId = collectEntities();
-      const entry = byId.get(id);
-      if (entry) dto = entityDto(id, entry, idString(findOwn(byId)));
-    } catch { /* ignore */ }
-    if (!dto) {
+    const byId = collectEntities();
+    let id = rec.pony ? idString(rec.pony) : null;
+    let entry = id ? byId.get(id) : null;
+    if (!entry && rec.name) {
+      const want = ptc.sanitizeName(rec.name).toLowerCase();
+      if (want) {
+        for (const [eid, e] of byId) {
+          if (ponyName(e.entity).toLowerCase() === want) { id = eid; entry = e; break; }
+        }
+      }
+    }
+    if (entry) {
+      const dto = entityDto(id, entry, idString(findOwn(byId)));
+      return { ...dto, at: rec.at };
+    }
+    if (rec.pony && id) {
       const pos = extractPosition(rec.pony, null);
-      dto = {
+      return {
         id,
         name: ponyName(rec.pony),
         isSelf: false,
         x: pos ? pos.x : null,
         y: pos ? pos.y : null,
-        precision: pos ? pos.precision : 'unknown'
+        precision: pos ? pos.precision : 'unknown',
+        at: rec.at
       };
     }
-    return { ...dto, at: rec.at };
+    if (rec.name) return { id: null, name: ptc.sanitizeName(rec.name), at: rec.at };
+    return null;
   }
   function actionClicked() {
-    return { clicked: clickedDto() };
+    let regions = 0;
+    try { regions = resolveRegions(game).length; } catch { regions = 0; }
+    if (!regions && directRegions.length && regionScore(directRegions) > 0) regions = directRegions.length;
+    return {
+      clicked: clickedDto(),
+      debug: { gameFound: Boolean(game), regions, pp: pageProbeCount(), ps: pageSeedCount() }
+    };
   }
   function findCamera() {
     const candidates = [game?.playerCamera?.camera, game?.playerCamera, game?.camera];
@@ -956,7 +986,14 @@
       }
       if (box) {
         const pony = ponyFromElement(box);
-        if (pony) setClicked(pony);
+        if (pony) {
+          setClicked(pony);
+        } else {
+          try {
+            const n = box.querySelector?.('.pony-box-name-text')?.textContent?.trim();
+            if (n) setClickedName(n);
+          } catch { /* ignore */ }
+        }
         return;
       }
       if (t.tagName && String(t.tagName).toUpperCase() === 'CANVAS') canvasClick(e, t);
@@ -1283,6 +1320,7 @@
   }
 
   let nextFullSearch = 0;
+  let fullSearchFails = 0;
 
   let nextDomScan = 0;
 
@@ -1552,7 +1590,17 @@
   }
   function deepSearchStep(budgetMs) {
     const now = Date.now();
-    if (!deepState || (deepState.doneAt && now - deepState.doneAt > 8000)) startDeepSearch();
+    if (!deepState || (deepState.doneAt && now - deepState.doneAt > 8000)) {
+      // Reseed only when new seed material appeared (new provider maps
+      // or component seeds) or occasionally otherwise — avoids endless
+      // full-graph rescans (lag) when discovery keeps failing.
+      const signature = allProviderMaps().length * 100000 + Math.max(0, pageSeedCount());
+      if (!deepState || signature !== deepSeedSignature || now - deepReseedAt > 60000) {
+        deepSeedSignature = signature;
+        deepReseedAt = now;
+        startDeepSearch();
+      }
+    }
     if (!deepState || !deepState.queue.length) { startDeepSearch(); if (!deepState.queue.length) return null; }
     const began = performance.now();
     const MAX_VISITED = 40000;
@@ -1643,7 +1691,7 @@
     let current = seeds.find((v) => v?.map && v?.playerCamera?.camera) || null;
     const gameOk = Boolean(game && looksLikeGame(game));
     if (!current && !gameOk && Date.now() >= nextFullSearch) {
-      nextFullSearch = Date.now() + 1500;
+      nextFullSearch = Date.now() + 1500 + Math.min(fullSearchFails, 3) * 2500;
       current = findGameFrom(providerRoots()) || findGameFrom(pageSeedsList().slice(0, 300)) || findGameFrom(ngContextObjects()) || (seeds.length ? findGameFrom(seeds) : null);
       if (!current) {
         // Injector closure: follow injector->parent links (any field
@@ -1665,6 +1713,8 @@
           }
         } catch { /* ignore */ }
       }
+      if (!current) fullSearchFails++;
+      else fullSearchFails = 0;
     }
     if (!current && !gameOk) {
       // Deep resumable search over everything reachable from the
@@ -1680,6 +1730,7 @@
       rootLView = null;
       releaseGameEvents();
       game = current;
+      fullSearchFails = 0;
       directRegions = [];
       deepState = null;
       discovery = null;

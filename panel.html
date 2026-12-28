@@ -26,19 +26,14 @@
   <section class="card" aria-label="Tracking player">
     <div class="row between">
       <h2>Player di world</h2>
-      <button id="refreshPlayers" type="button" class="btn btn-ghost btn-sm">↻ Refresh</button>
+      <button id="refreshPlayers" type="button" class="btn btn-ghost btn-sm">↻ Status</button>
     </div>
-    <label class="label" for="playerSelect">Pilih player</label>
-    <select id="playerSelect" aria-label="Pilih player">
-      <option value="">— Pilih player —</option>
-    </select>
     <div id="selectedActions" class="selected-actions" hidden>
       <span id="selectedName" class="player-name"></span>
       <button id="trackSelected" type="button" class="btn btn-ghost btn-sm">Track</button>
       <button id="exportSelected" type="button" class="btn btn-sm">.ptc</button>
     </div>
-    <input id="playerSearch" type="search" placeholder="Filter nama (opsional)…" aria-label="Filter nama player (opsional)">
-    <p class="hint">Cara termudah: aktifkan <strong>🎯 Klik player di game</strong>, lalu klik nama/karakter playernya di dalam game — otomatis terdeteksi. Atau pilih dari dropdown. <strong>Track</strong> mengikuti posisi secara real-time; <strong>.ptc</strong> mengunduh skinnya.</p>
+    <p class="hint">Cara termudah: aktifkan <strong>🎯 Klik player di game</strong>, lalu klik nama/karakter playernya di dalam game — otomatis terdeteksi, lalu Track/.ptc muncul di bawah. <strong>Track</strong> mengikuti posisi secara real-time; <strong>.ptc</strong> mengunduh skinnya.</p>
     <button id="clickModeBtn" type="button" class="btn btn-ghost">🎯 Klik player di game</button>
     <p id="clickModeHint" class="hint" hidden>Mode klik aktif — sekarang klik playernya di dalam game (daftar player bawaan game / karakter pony di world), lalu kembali ke sini. Player akan terpilih otomatis.</p>
     <p id="playerListEmpty" class="hint" hidden>Belum ada player terdeteksi. Aktifkan mode klik lalu klik playernya di game, atau berjalanlah ke area yang ramai lalu Refresh.</p>

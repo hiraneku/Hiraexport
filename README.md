@@ -25,8 +25,8 @@ Penting: **Chrome Android standar sama sekali tidak mendukung extension** (tidak
 - **HP/Android**: pakai **edisi userscript** `hiraexport.user.js` di root repo. Pasang browser yang mendukung userscript + extension manager, misalnya **Firefox Android** atau **Edge Android** + **Tampermonkey/Violentmonkey** dari store browser itu, lalu import file `.user.js` tersebut (buka file-nya, manager akan menawarkan install). Buka pony.town — tombol **"H" melayang** muncul di kanan bawah dan membuka panel yang sama. File ini di-generate dari source extension yang sama oleh `scripts/build-userscript.py` (regenerate setiap ada perubahan, ikut langkah di bagian Paket ZIP).
 
 ### Export skin player lain → `.ptc`
-1. Di panel, **pilih player dari dropdown "Pilih player"** (atau klik barisnya di daftar) — tidak perlu mengetik nama. Daftar terisi otomatis dan diperbarui tiap 2 detik selama panel terbuka, atau klik **↻ Refresh** kapan saja.
-2. Klik tombol **`.ptc`** (di baris playernya atau di aksi player terpilih). File `hiraexport-<namaplayer>.ptc` akan terunduh dan otomatis masuk ke **Library lokal**.
+1. Di panel, aktifkan **🎯 Klik player di game**, lalu klik nama playernya di daftar player bawaan game (atau karakter pony-nya di world) — player terpilih otomatis, tanpa daftar/list dan tanpa polling daftar berkala. Klik entri player kapan pun juga langsung terdeteksi saat panel dibuka/diperiksa.
+2. Klik tombol **`.ptc`** pada player terpilih. File `hiraexport-<namaplayer>.ptc` akan terunduh dan otomatis masuk ke **Library lokal**.
 3. Jika skin belum terbaca client: dekati/klik playernya di game dulu, lalu coba lagi.
 
 ### Import `.ptc` ke karakter sendiri
@@ -38,7 +38,7 @@ Penting: **Chrome Android standar sama sekali tidak mendukung extension** (tidak
 File `.ptc` hasil export kompatibel untuk diimpor ke <https://copytown.lol/character> seperti tools komunitas lainnya.
 
 ### Tracking posisi player
-1. Pilih player dari dropdown/baris daftar, lalu klik **Track** (hanya satu target dalam satu waktu).
+1. Pilih player lewat mode klik seperti di atas, lalu klik **Track** (hanya satu target dalam satu waktu).
 2. Panel menampilkan posisi (X/Y), jarak dari posisimu dalam world units, arah kompas relatif, tren mendekat/menjauh, dan waktu update terakhir — diperbarui tiap ±0,75 detik.
 3. Klik **Stop** untuk berhenti. Menutup panel juga menghentikan seluruh polling.
 

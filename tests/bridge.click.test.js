@@ -107,6 +107,18 @@ test('click: pony-box pointerdown selects the pony (clicked/position/snapshot)',
     docListeners.pointerdown({ target: { tagName: 'CANVAS', closest: () => null } });
     const after = await call('clicked', {});
     assert.equal(after.clicked?.id, '999');
+
+    // Name fallback: a pony-box whose component cannot be resolved still
+    // detects by its visible name text (skingrabber's name source).
+    const namedEl = {
+      __ngContext__: null,
+      closest: (sel) => (sel.includes('pony-box') ? namedEl : null),
+      querySelector: (sel) => (sel.includes('pony-box-name-text') ? { textContent: 'Named Pony' } : null)
+    };
+    docListeners.pointerdown({ target: namedEl });
+    const named = await call('clicked', {});
+    assert.equal(named.clicked?.id, null);
+    assert.equal(named.clicked?.name, 'Named Pony');
   } finally {
     ctx.__hiraexportBridge?.stop?.();
   }
