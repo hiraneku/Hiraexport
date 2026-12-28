@@ -349,10 +349,12 @@
       els.bridgeHint.textContent = players.length
         ? `${players.length} player terdeteksi. Klik Track untuk mengikuti posisi, atau .ptc untuk mengunduh skin.`
         : 'Terhubung, tetapi belum ada player. Berjalanlah ke area ramai lalu Refresh.';
-    } catch {
+    } catch (err) {
       players = [];
       setConn('menunggu…', '');
-      els.bridgeHint.textContent = 'Bridge belum merespons. Muat ulang tab game (F5) lalu buka panel ini lagi.';
+      els.bridgeHint.textContent =
+        'Bridge tidak merespons (' + (err?.message || 'error') + '). ' +
+        'Muat ulang tab game (F5) lalu buka panel lagi. Jika tetap gagal, kirim pesan dalam kurung ini ke developer.';
     }
     renderPlayers();
   }

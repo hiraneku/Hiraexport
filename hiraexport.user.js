@@ -1043,24 +1043,67 @@
     }
   }
 
+  const REQUEST_EVENT = 'hiraexport:bridge-request-ce';
+  const RESULT_EVENT = 'hiraexport:bridge-result-ce';
+  const seenRequests = new Map(); // requestId -> first-seen epoch ms
+
+  // The content side sends every request over BOTH transports (postMessage
+  // and a same-window CustomEvent) with the same requestId, because in
+  // userscript sandboxes a postMessage event's source may be neither the
+  // sandbox window nor unsafeWindow, while a CustomEvent dispatched on
+  // the shared window always reaches same-window listeners. Dedupe by
+  // requestId guarantees each action (especially staged apply) runs once.
+  function seenBefore(requestId) {
+    const now = Date.now();
+    for (const [id, at] of seenRequests) if (now - at > 60000) seenRequests.delete(id);
+    if (seenRequests.has(requestId)) return true;
+    seenRequests.set(requestId, now);
+    while (seenRequests.size > 200) seenRequests.delete(seenRequests.keys().next().value);
+    return false;
+  }
+
+  function emitResult(requestId, result) {
+    try {
+      window.postMessage({ type: RESULT_TYPE, requestId, result }, location.origin);
+    } catch { /* page torn down */ }
+    try {
+      window.dispatchEvent(new CustomEvent(RESULT_EVENT, { detail: { requestId, result } }));
+    } catch { /* CustomEvent unavailable in this realm */ }
+  }
+
+  async function handleRequest(requestId, action, payload) {
+    if (seenBefore(requestId)) return;
+    let result;
+    try {
+      result = await dispatch(action, payload || {});
+    } catch {
+      result = { ok: false, error: 'bridge-error' };
+    }
+    emitResult(requestId, result);
+  }
+
   async function receive(event) {
     const data = event.data;
+    const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : null;
     if (
-      event.source !== window ||
+      (event.source !== window && event.source !== pageWindow) ||
       event.origin !== location.origin ||
       !data || data.type !== REQUEST_TYPE ||
       !ACTIONS.includes(data.action) ||
       typeof data.requestId !== 'string' || !UUID_RE.test(data.requestId)
     ) return;
-    let result;
-    try {
-      result = await dispatch(data.action, data.payload || {});
-    } catch {
-      result = { ok: false, error: 'bridge-error' };
-    }
-    try {
-      window.postMessage({ type: RESULT_TYPE, requestId: data.requestId, result }, location.origin);
-    } catch { /* page torn down */ }
+    await handleRequest(data.requestId, data.action, data.payload || {});
+  }
+
+  async function receiveCustom(event) {
+    const detail = event?.detail;
+    if (
+      !detail || typeof detail !== 'object' ||
+      !ACTIONS.includes(detail.action) ||
+      typeof detail.requestId !== 'string' || !UUID_RE.test(detail.requestId) ||
+      !detail.payload || typeof detail.payload !== 'object'
+    ) return;
+    await handleRequest(detail.requestId, detail.action, detail.payload);
   }
 
   /* ---------------- main loop ---------------- */
@@ -1076,12 +1119,15 @@
   }
 
   addEventListener('message', receive);
+  addEventListener(REQUEST_EVENT, receiveCustom);
   globalThis.__hiraexportBridge = {
     version: '0.1.0',
     stop() {
       stopped = true;
       clearTimeout(timer);
       removeEventListener('message', receive);
+      removeEventListener(REQUEST_EVENT, receiveCustom);
+      seenRequests.clear();
       for (const info of sources.values()) info.restore();
       sources.clear();
       queueSource = null;
@@ -1111,6 +1157,8 @@
 
   const REQUEST_TYPE = 'hiraexport:bridge-request';
   const RESULT_TYPE = 'hiraexport:bridge-result';
+  const REQUEST_EVENT = 'hiraexport:bridge-request-ce';
+  const RESULT_EVENT = 'hiraexport:bridge-result-ce';
   const PANEL_TYPE = 'hiraexport:panel';
 
   const settings = { allowExport: true, allowApply: true, allowTracking: true, paceMs: 450 };
@@ -1168,19 +1216,37 @@
         clearTimeout(timer);
         pending.delete(requestId);
         reject(err);
+        return;
       }
+      try {
+        window.dispatchEvent(new CustomEvent(REQUEST_EVENT, { detail: { requestId, action, payload: payload || {} } }));
+      } catch { /* postMessage path remains */ }
     });
   }
 
+  function resolvePending(requestId, result) {
+    const entry = pending.get(requestId);
+    if (!entry) return;
+    pending.delete(requestId);
+    clearTimeout(entry.timer);
+    entry.resolve(result);
+  }
+
   addEventListener('message', (event) => {
-    if (event.source !== window || event.origin !== location.origin) return;
+    const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : null;
+    if ((event.source !== window && event.source !== pageWindow) || event.origin !== location.origin) return;
     const data = event.data;
     if (!data || data.type !== RESULT_TYPE || typeof data.requestId !== 'string') return;
-    const entry = pending.get(data.requestId);
-    if (!entry) return;
-    pending.delete(data.requestId);
-    clearTimeout(entry.timer);
-    entry.resolve(data.result);
+    resolvePending(data.requestId, data.result);
+  });
+
+  // Fallback transport for userscript sandboxes (see bridge): a same-window
+  // CustomEvent needs no source-identity check. The bridge dedupes by
+  // requestId, so receiving the reply twice is harmless.
+  addEventListener(RESULT_EVENT, (event) => {
+    const detail = event?.detail;
+    if (!detail || typeof detail.requestId !== 'string') return;
+    resolvePending(detail.requestId, detail.result);
   });
 
   function toyFromDto(toy) {
@@ -1618,10 +1684,12 @@
       els.bridgeHint.textContent = players.length
         ? `${players.length} player terdeteksi. Klik Track untuk mengikuti posisi, atau .ptc untuk mengunduh skin.`
         : 'Terhubung, tetapi belum ada player. Berjalanlah ke area ramai lalu Refresh.';
-    } catch {
+    } catch (err) {
       players = [];
       setConn('menunggu…', '');
-      els.bridgeHint.textContent = 'Bridge belum merespons. Muat ulang tab game (F5) lalu buka panel ini lagi.';
+      els.bridgeHint.textContent =
+        'Bridge tidak merespons (' + (err?.message || 'error') + '). ' +
+        'Muat ulang tab game (F5) lalu buka panel lagi. Jika tetap gagal, kirim pesan dalam kurung ini ke developer.';
     }
     renderPlayers();
   }

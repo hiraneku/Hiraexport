@@ -315,7 +315,7 @@
         els.bridge.textContent = 'Tab Pony Town tidak ditemukan. Buka https://pony.town/ terlebih dahulu.';
       } else {
         setConnection('menunggu…', 'warn');
-        els.bridge.textContent = 'Tab Pony Town ditemukan, tetapi bridge belum merespons. Muat ulang tab gamenya (F5) lalu coba lagi.';
+        els.bridge.textContent = 'Bridge tidak merespons (' + err.message + '). Muat ulang tab gamenya (F5) lalu coba lagi. Jika tetap gagal, kirim pesan dalam kurung ini ke developer.';
       }
     } finally {
       busy = false;

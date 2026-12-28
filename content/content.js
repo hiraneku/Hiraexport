@@ -15,6 +15,8 @@
 
   const REQUEST_TYPE = 'hiraexport:bridge-request';
   const RESULT_TYPE = 'hiraexport:bridge-result';
+  const REQUEST_EVENT = 'hiraexport:bridge-request-ce';
+  const RESULT_EVENT = 'hiraexport:bridge-result-ce';
   const PANEL_TYPE = 'hiraexport:panel';
 
   const settings = { allowExport: true, allowApply: true, allowTracking: true, paceMs: 450 };
@@ -72,19 +74,37 @@
         clearTimeout(timer);
         pending.delete(requestId);
         reject(err);
+        return;
       }
+      try {
+        window.dispatchEvent(new CustomEvent(REQUEST_EVENT, { detail: { requestId, action, payload: payload || {} } }));
+      } catch { /* postMessage path remains */ }
     });
   }
 
+  function resolvePending(requestId, result) {
+    const entry = pending.get(requestId);
+    if (!entry) return;
+    pending.delete(requestId);
+    clearTimeout(entry.timer);
+    entry.resolve(result);
+  }
+
   addEventListener('message', (event) => {
-    if (event.source !== window || event.origin !== location.origin) return;
+    const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : null;
+    if ((event.source !== window && event.source !== pageWindow) || event.origin !== location.origin) return;
     const data = event.data;
     if (!data || data.type !== RESULT_TYPE || typeof data.requestId !== 'string') return;
-    const entry = pending.get(data.requestId);
-    if (!entry) return;
-    pending.delete(data.requestId);
-    clearTimeout(entry.timer);
-    entry.resolve(data.result);
+    resolvePending(data.requestId, data.result);
+  });
+
+  // Fallback transport for userscript sandboxes (see bridge): a same-window
+  // CustomEvent needs no source-identity check. The bridge dedupes by
+  // requestId, so receiving the reply twice is harmless.
+  addEventListener(RESULT_EVENT, (event) => {
+    const detail = event?.detail;
+    if (!detail || typeof detail.requestId !== 'string') return;
+    resolvePending(detail.requestId, detail.result);
   });
 
   function toyFromDto(toy) {
