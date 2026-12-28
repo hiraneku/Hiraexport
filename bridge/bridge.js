@@ -134,7 +134,7 @@
             if (
               v && typeof v === 'object' &&
               Object.hasOwn(v, 'factory') && Object.hasOwn(v, 'value') &&
-              (Object.hasOwn(v, 'multi') || typeof k === 'function' || k?.ngMetadataName === 'InjectionToken')
+              (Object.hasOwn(v, 'multi') || typeof k !== 'object' || k?.ngMetadataName === 'InjectionToken')
             ) providerMaps.add(this);
           } catch { /* probe must never break the game */ }
           return Reflect.apply(original, this, arguments);
@@ -257,8 +257,8 @@
   const gameRegionsCache = new WeakMap();
   const failedRegionsCache = new WeakMap(); // object -> epoch ms of last empty resolve
 
-  function resolveRegionsInner(gameLike, seen) {
-    if (!isObject(gameLike) || seen.has(gameLike)) return [];
+  function resolveRegionsInner(gameLike, seen, depth = 0, budget = { n: 0 }) {
+    if (!isObject(gameLike) || seen.has(gameLike) || depth > 5 || ++budget.n > 400) return [];
     seen.add(gameLike);
     let found = regionsOf(gameLike);
     if (!found.length) {
@@ -266,19 +266,21 @@
         let value;
         try { value = gameLike[key]; } catch { value = undefined; }
         if (Array.isArray(value) && regionScore(value) > 0) { found = value; break; }
-        found = resolveRegionsInner(value, seen);
+        found = resolveRegionsInner(value, seen, depth + 1, budget);
         if (found.length) break;
       }
     }
     if (!found.length) {
       // Mangled property names: any reachable property (recursively,
-      // cycle-safe) that is a map-like object holding regions counts.
+      // cycle-safe, depth- and budget-capped so discovery stays snappy
+      // on large injector graphs) holding a map-like object with
+      // regions counts.
       let props = [];
       try { props = Object.values(Object.getOwnPropertyDescriptors(gameLike)).slice(0, 80); } catch { props = []; }
       for (const prop of props) {
         const value = prop?.value;
         if (value && typeof value === 'object' && !Array.isArray(value)) {
-          found = resolveRegionsInner(value, seen);
+          found = resolveRegionsInner(value, seen, depth + 1, budget);
           if (found.length) break;
         }
       }
@@ -382,11 +384,58 @@
     return null;
   }
 
+  function shadowRootsOf(doc) {
+    const roots = [];
+    if (!doc) return roots;
+    const seenRoots = new Set([doc]);
+    const stack = [doc];
+    while (stack.length && roots.length < 20) {
+      const rootNode = stack.pop();
+      let els = [];
+      try { els = rootNode.querySelectorAll('*'); } catch { els = []; }
+      let scannedEls = 0;
+      for (const el of els) {
+        if (++scannedEls > 8000) break;
+        let sr = null;
+        try { sr = el?.shadowRoot; } catch { sr = null; }
+        if (sr && !seenRoots.has(sr)) { seenRoots.add(sr); roots.push(sr); stack.push(sr); }
+      }
+    }
+    return roots;
+  }
+  function countPonyBoxes(doc) {
+    let n = 0;
+    try { n += doc.querySelectorAll('pony-box, .pony-box').length; } catch { /* ignore */ }
+    for (const sr of shadowRootsOf(doc)) {
+      try { n += sr.querySelectorAll('pony-box, .pony-box').length; } catch { /* ignore */ }
+      if (n > 5000) break;
+    }
+    return n;
+  }
+  function sampleEntityKeys(byId) {
+    try {
+      const first = byId?.values?.().next?.().value;
+      if (first?.entity && typeof first.entity === 'object') {
+        return Object.keys(first.entity).slice(0, 24).join(',').slice(0, 160);
+      }
+    } catch { /* ignore */ }
+    return '';
+  }
+
   function domPonyEntries(byId) {
     let doc = null;
     try { doc = pageWin().document || document; } catch { doc = document; }
     let els = [];
-    try { els = doc.querySelectorAll('pony-box, .pony-box'); } catch { els = []; }
+    try { els = [...doc.querySelectorAll('pony-box, .pony-box')]; } catch { els = []; }
+    for (const sr of shadowRootsOf(doc)) {
+      try { els.push(...sr.querySelectorAll('pony-box, .pony-box')); } catch { /* ignore */ }
+    }
+    try {
+      for (const t of doc.querySelectorAll('[title="Player options"]')) {
+        const box = t.closest?.('pony-box, .pony-box');
+        if (box && !els.includes(box)) els.push(box);
+      }
+    } catch { /* ignore */ }
     for (const el of els) {
       let pony = ponyByEl.get(el) || null;
       if (!pony) {
@@ -762,12 +811,19 @@
     try {
       for (const el of doc.querySelectorAll('app-root, canvas, pony-box, .pony-box')) pushEl(el);
     } catch { /* prioritized scan is best-effort */ }
-    let els = [];
-    try { els = doc.querySelectorAll('*'); } catch { els = []; }
     let scanned = 0;
-    for (const el of els) {
-      if (++scanned > 8000 || out.length >= 2000) break;
-      pushEl(el);
+    const scanEltRoot = (rootNode) => {
+      let els = [];
+      try { els = rootNode.querySelectorAll('*'); } catch { els = []; }
+      for (const el of els) {
+        if (++scanned > 8000 || out.length >= 2000) return;
+        pushEl(el);
+      }
+    };
+    scanEltRoot(doc);
+    for (const sr of shadowRootsOf(doc)) {
+      if (scanned > 8000 || out.length >= 2000) break;
+      scanEltRoot(sr);
     }
     // Component instances from the first few LViews are strong seeds:
     // the game view component (and through it the game service) lives
@@ -786,8 +842,15 @@
   function findGameFrom(seeds) {
     const exact = seeds.find((v) => v?.map && v?.playerCamera?.camera);
     if (exact) return exact;
-    for (const seed of seeds.slice(0, 400)) {
+    let deepChecked = 0;
+    for (const seed of seeds.slice(0, 4000)) {
       if (!isObject(seed)) continue;
+      // Cheap shallow check first (own properties only; field-cached).
+      try { if (regionsOf(seed).length) return seed; } catch { /* ignore */ }
+      // Expensive recursive check is capped; the deep provider-graph
+      // search covers the remaining seeds incrementally.
+      if (deepChecked >= 60) continue;
+      deepChecked++;
       if (looksLikeGame(seed)) return seed;
       let children = [];
       try { children = Object.values(Object.getOwnPropertyDescriptors(seed)).slice(0, 40); } catch { children = []; }
@@ -829,6 +892,93 @@
     return typeof v.B === 'string' || typeof v.name === 'string' ||
       Array.isArray(v.options) || 'options' in v || v.Ra !== undefined || v.look !== undefined;
   }
+  /* Injector closure: starting from the values in captured provider
+   * maps, follow injector -> parent-injector links (under ANY field
+   * names) and collect every reachable service. Directed walk over
+   * Angular's injector tree; results cached for 1.5 s. An object is
+   * treated as an injector when one of its own properties (any name)
+   * is a Map whose entries look like provider records
+   * ({factory, value, ...}). */
+  const injectorRecordsKey = new WeakMap();
+  let lastInjectorCount = 0;
+  let closureCacheAt = 0;
+  let closureCache = [];
+  function recordsMapOf(v) {
+    if (!isObject(v) || Array.isArray(v)) return null;
+    try {
+      const cachedKey = injectorRecordsKey.get(v);
+      if (cachedKey) {
+        const m = Object.getOwnPropertyDescriptor(v, cachedKey)?.value;
+        if (isMapLike(m)) return m;
+      }
+      const descriptors = Object.getOwnPropertyDescriptors(v);
+      for (const [k, d] of Object.entries(descriptors)) {
+        const m = d?.value;
+        if (!isMapLike(m)) continue;
+        let ok = false;
+        try {
+          const first = m.values().next().value;
+          ok = Boolean(first && typeof first === 'object' && 'factory' in first && 'value' in first);
+        } catch { ok = false; }
+        if (ok) { injectorRecordsKey.set(v, k); return m; }
+      }
+    } catch { /* ignore */ }
+    return null;
+  }
+  function injectorClosure() {
+    const now = Date.now();
+    if (closureCache.length && now - closureCacheAt < 1500) {
+      lastInjectorCount = closureCache.length;
+      return closureCache;
+    }
+    const injectors = [];
+    const seen = new Set();
+    const queue = [];
+    const pushInj = (v) => {
+      if (v && typeof v === 'object' && !seen.has(v) && recordsMapOf(v)) {
+        seen.add(v);
+        queue.push(v);
+        injectors.push(v);
+      }
+    };
+    for (const records of providerMaps) {
+      try {
+        for (const row of records.values()) {
+          let v;
+          try { v = row?.value; } catch { continue; }
+          pushInj(v);
+        }
+      } catch { /* ignore */ }
+    }
+    let idx = 0;
+    while (idx < queue.length && injectors.length < 2000) {
+      const inj = queue[idx++];
+      let descriptors = null;
+      try { descriptors = Object.getOwnPropertyDescriptors(inj); } catch { continue; }
+      for (const d of Object.values(descriptors)) {
+        const val = d?.value;
+        if (val && typeof val === 'object') pushInj(val);
+      }
+    }
+    closureCache = injectors;
+    closureCacheAt = now;
+    lastInjectorCount = injectors.length;
+    return injectors;
+  }
+  function servicesFromInjectors(injectors) {
+    const out = new Set();
+    for (const inj of injectors) {
+      const m = recordsMapOf(inj);
+      if (!m) continue;
+      try {
+        for (const row of m.values()) {
+          const v = row?.value;
+          if (v && typeof v === 'object' && !Array.isArray(v)) out.add(v);
+        }
+      } catch { /* ignore */ }
+    }
+    return [...out];
+  }
   function deepSeeds() {
     const seeds = [];
     const seen = new Set();
@@ -836,6 +986,14 @@
       if (Array.isArray(v)) { for (const item of v) push(item); return; }
       if (isTraversable(v) && !seen.has(v)) { seen.add(v); seeds.push(v); }
     };
+    for (const root of readRoots()) push(root);
+    try {
+      for (const inj of injectorClosure()) {
+        push(inj);
+        const m = recordsMapOf(inj);
+        if (m) { try { for (const row of m.values()) push(row?.value); } catch { /* ignore */ } }
+      }
+    } catch { /* ignore */ }
     for (const root of providerRoots()) push(root);
     for (const records of providerMaps) {
       try {
@@ -872,7 +1030,7 @@
     if (!deepState || (deepState.doneAt && now - deepState.doneAt > 8000)) startDeepSearch();
     if (!deepState || !deepState.queue.length) { startDeepSearch(); if (!deepState.queue.length) return null; }
     const began = performance.now();
-    const MAX_VISITED = 25000;
+    const MAX_VISITED = 40000;
     const MAX_DEPTH = 12;
     let promote = null;
     const recordRegions = (arr, holder, via) => {
@@ -884,8 +1042,16 @@
         directRegions = arr;
       }
       try {
-        if (via && holder && via.map === holder) promote = via;
-        else if (holder && holder.map && holder.events) promote = holder;
+        if (via && holder) {
+          // Promote the holder's parent only when it also looks like the
+          // game service (holds an events/store/connection-shaped field),
+          // not merely because it references the map holder.
+          const desc = Object.getOwnPropertyDescriptors(via);
+          const gameish = desc.map?.value === holder || 'events' in desc || 'yb' in desc ||
+            'R' in desc || 'playerCamera' in desc;
+          if (gameish) promote = via;
+        }
+        if (!promote && holder && holder.map && holder.events) promote = holder;
       } catch { /* ignore */ }
     };
     let processed = 0;
@@ -911,7 +1077,7 @@
       }
       if (depth >= MAX_DEPTH) continue;
       const enqueue = (child) => {
-        if (isTraversable(child) && !deepState.seen.has(child) && deepState.queue.length < 40000) {
+        if (isTraversable(child) && !deepState.seen.has(child) && deepState.queue.length < 60000) {
           deepState.queue.push([child, depth + 1, value]);
         }
       };
@@ -954,6 +1120,22 @@
     if (!current && !gameOk && Date.now() >= nextFullSearch) {
       nextFullSearch = Date.now() + 1500;
       current = findGameFrom(providerRoots()) || findGameFrom(ngContextObjects()) || (seeds.length ? findGameFrom(seeds) : null);
+      if (!current) {
+        // Injector closure: follow injector->parent links (any field
+        // names) from captured provider maps and test every reachable
+        // service. Directed and cached; catches the game service even
+        // when testabilities/DOM paths are unavailable.
+        try {
+          const services = servicesFromInjectors(injectorClosure());
+          current = findGameFrom(services);
+          if (!current) {
+            for (const s of services.slice(0, 5000)) {
+              const r = regionsOf(s);
+              if (r.length) { directRegions = r; break; }
+            }
+          }
+        } catch { /* ignore */ }
+      }
     }
     if (!current && !gameOk) {
       // Deep resumable search over everything reachable from the
@@ -995,7 +1177,7 @@
       const [value, depth] = discovery.queue[discovery.index++];
       if (
         !value || typeof value !== 'object' || discovery.seen.has(value) ||
-        value instanceof Node || ArrayBuffer.isView(value) || value instanceof ArrayBuffer ||
+        value instanceof Node || (typeof value.nodeType === 'number' && typeof value.nodeName === 'string' && 'ownerDocument' in value) || ArrayBuffer.isView(value) || value instanceof ArrayBuffer ||
         value instanceof Map || value instanceof Set
       ) continue;
       discovery.seen.add(value);
@@ -1038,11 +1220,12 @@
   function actionStatus() {
     let players = 0;
     let regions = 0;
-    try { players = collectEntities().size; } catch { players = 0; }
+    let entityKeys = '';
+    try { const byIdNow = collectEntities(); players = byIdNow.size; entityKeys = sampleEntityKeys(byIdNow); } catch { players = 0; }
     try { regions = resolveRegions(game).length; } catch { regions = 0; }
     if (!regions && directRegions.length && regionScore(directRegions) > 0) regions = directRegions.length;
     let ponyBoxes = 0;
-    try { ponyBoxes = (pageWin().document || document).querySelectorAll('pony-box, .pony-box').length; } catch { ponyBoxes = 0; }
+    try { ponyBoxes = countPonyBoxes(pageWin().document || document); } catch { ponyBoxes = 0; }
     return {
       ready: Boolean(game),
       specLoaded: Boolean(spec),
@@ -1057,12 +1240,15 @@
       domCtx: lastDomContextCount,
       roots: lastRootsCount,
       deep: lastDeepVisited,
-      disc: discoveredEntities.size
+      disc: discoveredEntities.size,
+      inj: lastInjectorCount,
+      ek: entityKeys
     };
   }
 
   function actionList() {
     const byId = collectEntities();
+    const entityKeys = sampleEntityKeys(byId);
     const own = findOwn(byId);
     const ownId = own ? idString(own) : null;
     const list = [...byId.entries()].map(([id, entry]) => entityDto(id, entry, ownId));
@@ -1071,8 +1257,8 @@
     try { regions = resolveRegions(game).length; } catch { regions = 0; }
     if (!regions && directRegions.length && regionScore(directRegions) > 0) regions = directRegions.length;
     let ponyBoxes = 0;
-    try { ponyBoxes = (pageWin().document || document).querySelectorAll('pony-box, .pony-box').length; } catch { ponyBoxes = 0; }
-    return { players: list, selfId: ownId, debug: { gameFound: Boolean(game), regions, knownCaptured: knownPonies.size, ponyBoxes, providers: providerMaps.size, tests: lastTestabilityCount, domCtx: lastDomContextCount, roots: lastRootsCount, deep: lastDeepVisited, disc: discoveredEntities.size } };
+    try { ponyBoxes = countPonyBoxes(pageWin().document || document); } catch { ponyBoxes = 0; }
+    return { players: list, selfId: ownId, debug: { gameFound: Boolean(game), regions, knownCaptured: knownPonies.size, ponyBoxes, providers: providerMaps.size, tests: lastTestabilityCount, domCtx: lastDomContextCount, roots: lastRootsCount, deep: lastDeepVisited, disc: discoveredEntities.size, inj: lastInjectorCount, ek: entityKeys } };
   }
 
   function actionPosition(id) {
