@@ -91,16 +91,91 @@
   }
 
   function readToy(p) {
-    const extra = Array.isArray(p?.options) ? p.options.find((o) => o?.type === 0) : p?.options;
-    if (!extra || extra.type !== 0) return null;
-    const toy = extra.toy;
-    if (Number.isInteger(toy) && toy >= 0 && toy <= 65535) return { kind: 'id', value: toy };
-    const raw = ptc.bytesOf(toy);
-    if (raw && ptc.validLook(raw)) return { kind: 'custom', lookBase64: ptc.bytesToBase64(raw) };
+    const normalize = (toy) => {
+      if (Number.isInteger(toy) && toy >= 0 && toy <= 65535) return { kind: 'id', value: toy };
+      const raw = ptc.bytesOf(toy);
+      if (raw && ptc.validLook(raw)) return { kind: 'custom', lookBase64: ptc.bytesToBase64(raw) };
+      return null;
+    };
+    const typed = Array.isArray(p?.options)
+      ? p.options.find((o) => o?.type === 0)
+      : (p?.options?.type === 0 ? p.options : null);
+    if (typed) return normalize(typed.toy);
+    if (p?.options && !Array.isArray(p.options) && p.options.toy !== undefined) return normalize(p.options.toy);
     return null;
   }
 
   /* ---------------- Angular / game discovery ---------------- */
+
+  // Collect Angular injector "records" maps by probing the page realm's
+    // Map.prototype.set: Angular registers providers as records with
+    // factory/value/multi own-properties. This finds DI-held services
+    // (including the game service) without relying on Angular
+    // testabilities, which current builds may not expose. Best-effort:
+    // every failure path is caught so the game is never broken.
+    const providerMaps = new Set();
+    let origPageMapSet = null;
+    function installMapProbe() {
+      try {
+        const PageMap = pageWin().Map || Map;
+        if (!PageMap?.prototype?.set || PageMap.prototype.set.__hiraexportProbe) return;
+        origPageMapSet = PageMap.prototype.set;
+        const original = origPageMapSet;
+        const probe = function (k, v) {
+          try {
+            if (
+              v && typeof v === 'object' &&
+              Object.hasOwn(v, 'factory') && Object.hasOwn(v, 'value') && Object.hasOwn(v, 'multi') &&
+              (typeof k === 'function' || k?.ngMetadataName === 'InjectionToken')
+            ) providerMaps.add(this);
+          } catch { /* probe must never break the game */ }
+          return Reflect.apply(original, this, arguments);
+        };
+        probe.__hiraexportProbe = true;
+        PageMap.prototype.set = probe;
+      } catch { /* probe is best-effort */ }
+    }
+    function releaseMapProbe() {
+      try {
+        const PageMap = pageWin().Map || Map;
+        if (PageMap?.prototype?.set?.__hiraexportProbe && origPageMapSet) {
+          PageMap.prototype.set = origPageMapSet;
+        }
+      } catch { /* ignore */ }
+    }
+    function providerRoots() {
+      const out = new Set();
+      const injectors = [];
+      const seen = new Set();
+      const ownVal = (v, k) => {
+        try { return Object.getOwnPropertyDescriptor(v, k)?.value; } catch { return undefined; }
+      };
+      const add = (v) => { if (v && typeof v === 'object' && !Array.isArray(v)) out.add(v); };
+      const isMap = (v) => Object.prototype.toString.call(v) === '[object Map]';
+      for (const records of providerMaps) {
+        let rows = [];
+        try { rows = [...records.values()]; } catch { continue; }
+        for (const row of rows) {
+          const v = ownVal(row, 'value');
+          add(v);
+          if (isMap(ownVal(v, 'records'))) injectors.push(v);
+        }
+      }
+      for (let i = 0; i < injectors.length && i < 32; i++) {
+        const inj = injectors[i];
+        if (!inj || seen.has(inj)) continue;
+        seen.add(inj);
+        const rec = ownVal(inj, 'records');
+        if (isMap(rec)) {
+          try { for (const row of rec.values()) add(ownVal(row, 'value')); } catch { /* ignore */ }
+        }
+        for (const k of ['parent', 'parentInjector', 'injector']) {
+          const p = ownVal(inj, k);
+          if (p && typeof p === 'object' && !seen.has(p)) injectors.push(p);
+        }
+      }
+      return [...out];
+    }
 
   function readRoots() {
     const roots = [];
@@ -170,35 +245,46 @@
   }
 
   const gameRegionsCache = new WeakMap();
+  const failedRegionsCache = new WeakMap(); // object -> epoch ms of last empty resolve
 
-  function resolveRegions(gameLike) {
-    if (!isObject(gameLike)) return [];
-    const cached = gameRegionsCache.get(gameLike);
-    if (cached && regionScore(cached) > 0) return cached;
+  function resolveRegionsInner(gameLike, seen) {
+    if (!isObject(gameLike) || seen.has(gameLike)) return [];
+    seen.add(gameLike);
     let found = regionsOf(gameLike);
     if (!found.length) {
       for (const key of ['map', 'regions', 'world', 'gameMap']) {
         let value;
         try { value = gameLike[key]; } catch { value = undefined; }
         if (Array.isArray(value) && regionScore(value) > 0) { found = value; break; }
-        found = regionsOf(value);
+        found = resolveRegionsInner(value, seen);
         if (found.length) break;
       }
     }
     if (!found.length) {
-      // Mangled property names: any direct property that is itself a
-      // map-like object holding a regions collection counts.
+      // Mangled property names: any reachable property (recursively,
+      // cycle-safe) that is a map-like object holding regions counts.
       let props = [];
       try { props = Object.values(Object.getOwnPropertyDescriptors(gameLike)).slice(0, 80); } catch { props = []; }
       for (const prop of props) {
         const value = prop?.value;
         if (value && typeof value === 'object' && !Array.isArray(value)) {
-          found = regionsOf(value);
+          found = resolveRegionsInner(value, seen);
           if (found.length) break;
         }
       }
     }
     if (found.length) gameRegionsCache.set(gameLike, found);
+    return found;
+  }
+
+  function resolveRegions(gameLike) {
+    if (!isObject(gameLike)) return [];
+    const cached = gameRegionsCache.get(gameLike);
+    if (cached && regionScore(cached) > 0) return cached;
+    const failedAt = failedRegionsCache.get(gameLike);
+    if (failedAt && Date.now() - failedAt < 5000) return [];
+    const found = resolveRegionsInner(gameLike, new Set());
+    if (!found.length) failedRegionsCache.set(gameLike, Date.now());
     return found;
   }
 
@@ -208,6 +294,63 @@
     try { return resolveRegions(value).length > 0; } catch { return false; }
   }
 
+  let rootLView = null;
+  function looksLikeLView(v) {
+    return (
+      Array.isArray(v) && v.length >= 20 &&
+      v[1] && typeof v[1] === 'object' && typeof v[1].type === 'number' &&
+      (Array.isArray(v[1].blueprint) || Array.isArray(v[1].data))
+    );
+  }
+  function findRootLView() {
+    if (!game) return null;
+    const paths = [
+      () => game.bc?.changeDetector?.ta,
+      () => game.bc?.changeDetector?._lView,
+      () => game.bc?._lView,
+      () => game._a?.changeDetector?.ta
+    ];
+    for (const get of paths) {
+      try {
+        const v = get();
+        if (looksLikeLView(v)) return v;
+      } catch { /* ignore */ }
+    }
+    return null;
+  }
+  function walkLViewTree(root, element) {
+    if (!looksLikeLView(root)) return null;
+    const seen = new Set([root]);
+    const queue = [root];
+    let processed = 0;
+    while (queue.length && processed < 20000) {
+      const lv = queue.shift();
+      processed++;
+      if (lv[1]?.type === 1 && lv[0] === element) return lv[8] || null;
+      for (let i = 0; i < lv.length; i++) {
+        const c = lv[i];
+        if (!Array.isArray(c) || seen.has(c)) continue;
+        seen.add(c);
+        if (looksLikeLView(c)) queue.push(c);
+        else for (const x of c) if (looksLikeLView(x) && !seen.has(x)) { seen.add(x); queue.push(x); }
+      }
+    }
+    return null;
+  }
+  function resolveComponent(el) {
+    if (!el) return null;
+    if (!rootLView) rootLView = findRootLView();
+    if (rootLView) {
+      const comp = walkLViewTree(rootLView, el);
+      if (comp) return comp;
+    }
+    try {
+      const c = pageWin().ng?.getComponent?.(el);
+      if (c) return c;
+    } catch { /* ignore */ }
+    return null;
+  }
+
   function domPonyEntries(byId) {
     let doc = null;
     try { doc = pageWin().document || document; } catch { doc = document; }
@@ -215,7 +358,7 @@
     try { els = doc.querySelectorAll('pony-box, .pony-box'); } catch { els = []; }
     for (const el of els) {
       let pony = null;
-      try { pony = pageWin().ng?.getComponent?.(el)?.pony || null; } catch { pony = null; }
+      try { pony = resolveComponent(el)?.pony || null; } catch { pony = null; }
       if (!pony && Array.isArray(el.__ngContext__)) {
         for (const item of el.__ngContext__) {
           if (item?.pony && idString(item.pony)) { pony = item.pony; break; }
@@ -390,6 +533,16 @@
 
   function decodeLook(lookObj) {
     if (!isObject(lookObj)) return null;
+    // Current client builds expose the logical look bytes as Ra with an
+    // encrypted flag Pc; reading Ra may itself trigger lazy decryption.
+    try {
+      const ra = ptc.bytesOf(lookObj.Ra);
+      if (ra && ptc.validLook(ra) && lookObj.Pc !== true) return new Uint8Array(ra);
+      if (ra && spec && lookObj.Pc === true) {
+        const dec = xorWithKey(ra, spec.key);
+        if (ptc.validLook(dec)) return dec;
+      }
+    } catch { /* fall through to spec-based decode */ }
     if (spec) {
       // Reading the logical field first matters: the game's getter lazily
       // decrypts the data field and flips the encrypted flag.
@@ -431,6 +584,34 @@
     } else {
       rememberRaw(pony, lookObj);
     }
+  }
+
+  const hookedEvents = new WeakSet();
+  let eventDisposers = [];
+  function hookGameEvents() {
+    if (!game?.events || typeof game.events !== 'object') return;
+    for (const key of Object.keys(game.events)) {
+      const ev = game.events[key];
+      if (!ev || typeof ev !== 'object' || hookedEvents.has(ev) || typeof ev.subscribe !== 'function') continue;
+      hookedEvents.add(ev);
+      try {
+        const off = ev.subscribe((...args) => {
+          for (const arg of args) {
+            try {
+              if (arg?.pony && arg?.look && typeof arg.look === 'object') capture(arg.pony, arg.look);
+            } catch { /* ignore */ }
+          }
+        });
+        if (typeof off === 'function') eventDisposers.push(off);
+        else if (off && typeof off.unsubscribe === 'function') eventDisposers.push(() => off.unsubscribe());
+      } catch { /* ignore */ }
+    }
+  }
+  function releaseGameEvents() {
+    for (const dispose of eventDisposers) {
+      try { dispose(); } catch { /* ignore */ }
+    }
+    eventDisposers = [];
   }
 
   function attach(source) {
@@ -517,7 +698,7 @@
   function findGameFrom(seeds) {
     const exact = seeds.find((v) => v?.map && v?.playerCamera?.camera);
     if (exact) return exact;
-    for (const seed of seeds) {
+    for (const seed of seeds.slice(0, 400)) {
       if (!isObject(seed)) continue;
       if (looksLikeGame(seed)) return seed;
       let children = [];
@@ -536,18 +717,22 @@
     const gameOk = Boolean(game && looksLikeGame(game));
     if (!current && !gameOk && Date.now() >= nextFullSearch) {
       nextFullSearch = Date.now() + 1500;
-      current = findGameFrom(ngContextObjects()) || (seeds.length ? findGameFrom(seeds) : null);
+      current = findGameFrom(providerRoots()) || findGameFrom(ngContextObjects()) || (seeds.length ? findGameFrom(seeds) : null);
     }
     if (current && current !== game && !gameOk) {
       for (const info of sources.values()) info.restore();
       sources.clear();
       queueSource = null;
+      rootLView = null;
+      releaseGameEvents();
       game = current;
       discovery = null;
     } else if (!current && game && !gameOk) {
       for (const info of sources.values()) info.restore();
       sources.clear();
       queueSource = null;
+      rootLView = null;
+      releaseGameEvents();
       game = null;
       discovery = null;
     }
@@ -646,6 +831,38 @@
     return { found: Boolean(target), target, self };
   }
 
+  function resolveLookViaYb(pony) {
+    const Xi = game?.yb?.Xi;
+    if (!Array.isArray(Xi) || !Xi.length || !pony) return null;
+    const id = idString(pony);
+    let best = null;
+    let bestScore = 0;
+    for (const entry of Xi) {
+      const zh = entry?.Zh;
+      if (!zh) continue;
+      const list = Array.isArray(zh) ? zh : Object.values(zh);
+      for (const pair of list) {
+        if (!Array.isArray(pair) || pair.length < 2) continue;
+        const [meta, lookObj] = pair;
+        if (!lookObj || typeof lookObj !== 'object') continue;
+        const dec = decodeLook(lookObj);
+        if (!dec) continue;
+        let score = 0;
+        if (meta === pony) score = 100;
+        else if (id && meta != null && String(meta) === id) score = 50;
+        else if (meta && typeof meta === 'object') {
+          if (meta.pony === pony) score = 100;
+          else if (id && (String(meta.j ?? '') === id || String(meta.U ?? '') === id || String(meta.id ?? '') === id)) score = 50;
+          else if (pony.J !== undefined && meta.J === pony.J) score = 30;
+          else if (pony.B && meta.B === pony.B) score = 20;
+        } else if (pony.J !== undefined && meta === pony.J) score = 30;
+        else if (pony.B && meta === pony.B) score = 20;
+        if (score > bestScore) { bestScore = score; best = dec; }
+      }
+    }
+    return bestScore >= 20 ? best : null;
+  }
+
   function actionSnapshot(id) {
     scanQueues();
     const byId = collectEntities();
@@ -655,6 +872,13 @@
     if (!look && rawLookObjects.has(entry.entity)) {
       capture(entry.entity, rawLookObjects.get(entry.entity));
       look = looks.get(entry.entity);
+    }
+    if (!look) {
+      const viaYb = resolveLookViaYb(entry.entity);
+      if (viaYb) {
+        looks.set(entry.entity, new Uint8Array(viaYb));
+        look = viaYb;
+      }
     }
     if (!look) return { ready: false, reason: 'look-not-captured', name: ponyName(entry.entity) };
     return {
@@ -884,6 +1108,7 @@
     try {
       if (!spec) void fetchSpec();
       if (discovery || Date.now() >= nextDiscovery) discover();
+      if (game) hookGameEvents();
       if (!document.hidden) scanQueues();
     } catch { /* never break the game */ }
     timer = setTimeout(tick, discovery || !sources.size ? 80 : 350);
@@ -898,6 +1123,9 @@
       clearTimeout(timer);
       removeEventListener('message', receive);
       removeEventListener(REQUEST_EVENT, receiveCustom);
+      releaseGameEvents();
+      releaseMapProbe();
+      rootLView = null;
       seenRequests.clear();
       for (const info of sources.values()) info.restore();
       sources.clear();
@@ -907,5 +1135,6 @@
       delete globalThis.__hiraexportBridge;
     }
   };
+  installMapProbe();
   tick();
 })();
