@@ -10,7 +10,7 @@ pony.town instead, including the floating "H" in-page panel.
 
 The bundle reuses the extension sources unchanged wherever possible:
   shared/ptc.js + shared/geo.js   codec + geometry helpers
-  bridge/bridge.js                game-internal bridge (3 small
+  bridge/bridge.js                game-internal bridge (small
                                     adaptations below for the userscript
                                     sandbox: unsafeWindow testabilities +
                                     realm-agnostic Map/Set/ArrayBuffer
@@ -89,10 +89,6 @@ SHIM = r"""
 # from the page realm, where `instanceof Map/Set/ArrayBuffer` against
 # this realm's constructors returns false.
 BRIDGE_TRANSFORMS = [
-    (
-        "window.getAllAngularTestabilities?.()",
-        "(typeof unsafeWindow !== 'undefined' ? unsafeWindow : window).getAllAngularTestabilities?.()",
-    ),
     (
         "injector.records instanceof Map",
         "Object.prototype.toString.call(injector.records) === '[object Map]'",

@@ -305,7 +305,8 @@
       setConnection('terhubung', 'ok');
       els.bridge.textContent = players.length
         ? `${players.length} player terdeteksi di area yang dimuat client. Klik Track untuk mengikuti posisi, atau .ptc untuk mengunduh skin.`
-        : 'Terhubung, tetapi belum ada player terdeteksi. Berjalanlah ke area yang ramai lalu Refresh.';
+        : 'Terhubung, tetapi belum ada player terdeteksi. Berjalanlah ke area yang ramai lalu Refresh.' +
+          (result?.debug ? ` Debug: game=${result.debug.gameFound ? 'terdeteksi' : 'tidak ditemukan'}, regions=${result.debug.regions}, tertangkap=${result.debug.knownCaptured}.` : '');
       renderPlayers();
     } catch (err) {
       players = [];

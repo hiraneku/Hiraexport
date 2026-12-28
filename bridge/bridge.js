@@ -61,18 +61,20 @@
   let timer = 0;
   let stopped = false;
   const regionFields = new WeakMap(); // map object -> property name holding regions
+  const knownPonies = new Map(); // id -> { pony, lastSeen } captured from look queue
 
   /* ---------------- small helpers ---------------- */
 
   const isObject = (v) => Boolean(v) && typeof v === 'object';
-  const safeId = (v) => v?.j ?? v?.U ?? v?.id;
+  const pageWin = () => (typeof unsafeWindow !== 'undefined' ? unsafeWindow : window);
+  const safeId = (v) => v?.j ?? v?.U ?? v?.id ?? v?._id ?? v?.uid ?? v?.entityId ?? v?.playerId ?? v?.key;
   const idString = (v) => {
     const id = safeId(v);
     if (typeof id === 'number' && Number.isSafeInteger(id)) return String(id);
     if (typeof id === 'string' && id.length > 0 && id.length < 80) return id;
     return null;
   };
-  const ponyName = (v) => ptc.sanitizeName(v?.B ?? v?.name ?? v?.displayName);
+  const ponyName = (v) => ptc.sanitizeName(v?.B ?? v?.name ?? v?.displayName ?? v?.username ?? v?.playerName ?? v?.nickname);
 
   function xorWithKey(raw, key) {
     const out = new Uint8Array(raw.length);
@@ -104,7 +106,7 @@
     const roots = [];
     let testabilities = [];
     try {
-      testabilities = window.getAllAngularTestabilities?.() || [];
+      testabilities = pageWin().getAllAngularTestabilities?.() || [];
     } catch {
       testabilities = [];
     }
@@ -121,19 +123,25 @@
     return roots;
   }
 
-  function isRegion(value) {
-    return Boolean(
-      value && typeof value === 'object' &&
-      Number.isSafeInteger(value.x) && Number.isSafeInteger(value.y) &&
-      ArrayBuffer.isView(value.tiles) && value.tiles.BYTES_PER_ELEMENT === 1 && value.tiles.length === 64
-    );
+  function isRegionLike(value) {
+    return Boolean(value && typeof value === 'object' && (Array.isArray(value.entities) || ArrayBuffer.isView(value.tiles)));
   }
 
-  function isRegionCollection(value) {
-    return (
-      Array.isArray(value) && value.length > 0 && value.length <= 16384 &&
-      value.slice(0, 4).every(isRegion)
-    );
+  // Score a candidate regions array: 2 = has entities arrays (strong),
+  // 1 = only the classic 8x8 tiles signature, 0 = not a regions collection.
+  function regionScore(arr) {
+    if (!Array.isArray(arr) || arr.length === 0 || arr.length > 16384) return 0;
+    const sample = arr.slice(0, 16);
+    let like = 0;
+    let withEntities = 0;
+    let withTiles64 = 0;
+    for (const item of sample) {
+      if (isRegionLike(item)) like++;
+      if (Array.isArray(item?.entities)) withEntities++;
+      if (ArrayBuffer.isView(item?.tiles) && item.tiles.length === 64) withTiles64++;
+    }
+    if (like < Math.ceil(sample.length / 2)) return 0;
+    return withEntities > 0 ? 2 : (withTiles64 > 0 ? 1 : 0);
   }
 
   function regionsOf(map) {
@@ -141,30 +149,87 @@
     const cached = regionFields.get(map);
     if (cached) {
       const value = Object.getOwnPropertyDescriptor(map, cached)?.value;
-      if (isRegionCollection(value)) return value;
+      if (regionScore(value) > 0) return value;
       regionFields.delete(map);
     }
+    let best = null;
+    let bestScore = 0;
     for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(map)).slice(0, 200)) {
-      if (isRegionCollection(descriptor.value)) {
-        regionFields.set(map, key);
-        return descriptor.value;
+      const score = regionScore(descriptor.value);
+      if (score > bestScore) {
+        bestScore = score;
+        best = { key, value: descriptor.value };
+        if (score === 2) break;
       }
     }
+    if (best) {
+      regionFields.set(map, best.key);
+      return best.value;
+    }
     return [];
+  }
+
+  function resolveRegions(gameLike) {
+    if (!isObject(gameLike)) return [];
+    for (const key of ['map', 'regions', 'world', 'gameMap']) {
+      let value;
+      try { value = gameLike[key]; } catch { value = undefined; }
+      if (Array.isArray(value) && regionScore(value) > 0) return value;
+      const found = regionsOf(value);
+      if (found.length) return found;
+    }
+    return [];
+  }
+
+  function looksLikeGame(value) {
+    if (!isObject(value)) return false;
+    if (value?.map && value?.playerCamera?.camera) return true;
+    try { return resolveRegions(value).length > 0; } catch { return false; }
+  }
+
+  function domPonyEntries(byId) {
+    let doc = null;
+    try { doc = pageWin().document || document; } catch { doc = document; }
+    let els = [];
+    try { els = doc.querySelectorAll('pony-box, .pony-box'); } catch { els = []; }
+    for (const el of els) {
+      let pony = null;
+      try { pony = pageWin().ng?.getComponent?.(el)?.pony || null; } catch { pony = null; }
+      if (!pony && Array.isArray(el.__ngContext__)) {
+        for (const item of el.__ngContext__) {
+          if (item?.pony && idString(item.pony)) { pony = item.pony; break; }
+          if (item && typeof item === 'object' && idString(item) && (item.B || item.name)) { pony = item; break; }
+        }
+      }
+      const id = pony ? idString(pony) : null;
+      if (id && !byId.has(id) && byId.size < MAX_ENTITIES) byId.set(id, { entity: pony, region: null });
+    }
   }
 
   function collectEntities() {
     const byId = new Map();
     if (!game) return byId;
-    for (const region of regionsOf(game.map)) {
+    for (const region of resolveRegions(game)) {
+      if (byId.size >= MAX_ENTITIES) break;
       if (!Array.isArray(region.entities)) continue;
       for (const entity of region.entities) {
-        if (byId.size >= MAX_ENTITIES) return byId;
+        if (byId.size >= MAX_ENTITIES) break;
         const id = idString(entity);
         if (!id || byId.has(id)) continue;
         byId.set(id, { entity, region });
       }
     }
+    const fromRegions = byId.size;
+    const now = Date.now();
+    for (const [id, rec] of knownPonies) {
+      if (byId.has(id)) continue;
+      if (fromRegions > 0 && now - rec.lastSeen > 30000) {
+        knownPonies.delete(id);
+        continue;
+      }
+      if (byId.size < MAX_ENTITIES) byId.set(id, { entity: rec.pony, region: null });
+    }
+    try { domPonyEntries(byId); } catch { /* DOM fallback is best-effort */ }
     return byId;
   }
 
@@ -332,6 +397,12 @@
 
   function capture(pony, lookObj) {
     if (!isObject(pony) || !isObject(lookObj)) return;
+    const cid = idString(pony);
+    if (cid) {
+      if (knownPonies.has(cid)) knownPonies.delete(cid);
+      knownPonies.set(cid, { pony, lastSeen: Date.now() });
+      while (knownPonies.size > 1000) knownPonies.delete(knownPonies.keys().next().value);
+    }
     lookObjects.set(pony, lookObj);
     const decoded = decodeLook(lookObj);
     if (decoded) {
@@ -386,14 +457,69 @@
     }
   }
 
+  let nextFullSearch = 0;
+
+  function ngContextObjects() {
+    const now = Date.now();
+    if (now < nextDomScan) return [];
+    nextDomScan = now + 1500;
+    const out = [];
+    const seen = new Set();
+    let doc = null;
+    try { doc = pageWin().document || document; } catch { doc = document; }
+    let els = [];
+    try { els = doc.querySelectorAll('*'); } catch { return out; }
+    let scanned = 0;
+    for (const el of els) {
+      if (++scanned > 5000 || out.length >= 800) break;
+      const ctx = el.__ngContext__;
+      if (!Array.isArray(ctx)) continue;
+      for (const item of ctx) {
+        if (item && typeof item === 'object' && !Array.isArray(item) && !seen.has(item)) {
+          seen.add(item);
+          out.push(item);
+        }
+      }
+    }
+    return out;
+  }
+  let nextDomScan = 0;
+
+  function findGameFrom(seeds) {
+    const exact = seeds.find((v) => v?.map && v?.playerCamera?.camera);
+    if (exact) return exact;
+    for (const seed of seeds) {
+      if (!isObject(seed)) continue;
+      if (looksLikeGame(seed)) return seed;
+      let children = [];
+      try { children = Object.values(Object.getOwnPropertyDescriptors(seed)).slice(0, 40); } catch { children = []; }
+      for (const child of children) {
+        const value = child?.value;
+        if (value && typeof value === 'object' && looksLikeGame(value)) return value;
+      }
+    }
+    return null;
+  }
+
   function discover() {
-    const roots = readRoots();
-    const current = roots.find((v) => v?.map && v?.playerCamera?.camera);
-    if (current !== game) {
+    const seeds = readRoots();
+    let current = seeds.find((v) => v?.map && v?.playerCamera?.camera) || null;
+    const gameOk = Boolean(game && looksLikeGame(game));
+    if (!current && !gameOk && Date.now() >= nextFullSearch) {
+      nextFullSearch = Date.now() + 1500;
+      current = findGameFrom(ngContextObjects()) || (seeds.length ? findGameFrom(seeds) : null);
+    }
+    if (current && current !== game && !gameOk) {
       for (const info of sources.values()) info.restore();
       sources.clear();
       queueSource = null;
-      game = current || null;
+      game = current;
+      discovery = null;
+    } else if (!current && game && !gameOk) {
+      for (const info of sources.values()) info.restore();
+      sources.clear();
+      queueSource = null;
+      game = null;
       discovery = null;
     }
     if (!game) return;
@@ -450,12 +576,17 @@
 
   function actionStatus() {
     let players = 0;
+    let regions = 0;
     try { players = collectEntities().size; } catch { players = 0; }
+    try { regions = resolveRegions(game).length; } catch { regions = 0; }
     return {
       ready: Boolean(game),
       specLoaded: Boolean(spec),
       capturing: sources.size > 0,
-      players
+      players,
+      gameFound: Boolean(game),
+      regions,
+      knownCaptured: knownPonies.size
     };
   }
 
@@ -465,7 +596,9 @@
     const ownId = own ? idString(own) : null;
     const list = [...byId.entries()].map(([id, entry]) => entityDto(id, entry, ownId));
     list.sort((a, b) => (a.isSelf === b.isSelf ? a.name.localeCompare(b.name) : a.isSelf ? -1 : 1));
-    return { players: list, selfId: ownId };
+    let regions = 0;
+    try { regions = resolveRegions(game).length; } catch { regions = 0; }
+    return { players: list, selfId: ownId, debug: { gameFound: Boolean(game), regions, knownCaptured: knownPonies.size } };
   }
 
   function actionPosition(id) {
