@@ -171,8 +171,7 @@
       '    var orig = Map.prototype.set;',
       '    var probe = function (k, v) {',
       '      try {',
-      "        if (v && typeof v === 'object' && Object.hasOwn(v, 'factory') && Object.hasOwn(v, 'value') &&",
-      "            (Object.hasOwn(v, 'multi') || typeof k !== 'object' || (k && k.ngMetadataName === 'InjectionToken'))) {",
+      "        if (v && typeof v === 'object' && 'factory' in v && (Object.hasOwn(v, 'factory') || Object.hasOwn(v, 'value'))) {",
       '          maps.add(this);',
       '        }',
       '      } catch (e) {}',
@@ -184,6 +183,127 @@
       '  } catch (e) {}',
       '})();'
     ].join('\n');
+    // Page-realm poller: harvests seed objects the sandbox bridge may
+    // not be able to see (component instances via __ngContext__ LViews,
+    // ng.getComponent, Angular testabilities) and publishes them on
+    // window.__hiraexportSeeds. Runs in the page realm, so DOM/Angular
+    // access is unrestricted. Stops early once enough seeds are found.
+    const PAGE_POLLER_CODE = [
+      '(function () {',
+      '  try {',
+      '    var W = window;',
+      '    if (W.__hiraexportPagePoller) return;',
+      '    W.__hiraexportPagePoller = true;',
+      '    var seeds = W.__hiraexportSeeds || (W.__hiraexportSeeds = []);',
+      '    var seenSeed = new Set();',
+      '    var seenLv = new Set();',
+      '    function addSeed(o) {',
+      '      try {',
+      "        if (o && typeof o === 'object' && !seenSeed.has(o) && seeds.length < 2000) { seenSeed.add(o); seeds.push(o); }",
+      '      } catch (e) {}',
+      '    }',
+      '    function looksLView(v) {',
+      "      return Array.isArray(v) && v.length >= 20 && v[1] && typeof v[1] === 'object' &&",
+      "        typeof v[1].type === 'number' && (Array.isArray(v[1].blueprint) || Array.isArray(v[1].data));",
+      '    }',
+      '    function collectComps(root) {',
+      '      if (seenLv.has(root)) return;',
+      '      seenLv.add(root);',
+      '      var queue = [root];',
+      '      var processed = 0;',
+      '      while (queue.length && processed < 4000) {',
+      '        var lv = queue.shift();',
+      '        processed++;',
+      "        try { if (lv[8] && typeof lv[8] === 'object') addSeed(lv[8]); } catch (e) {}",
+      '        for (var i = 0; i < lv.length; i++) {',
+      '          var c = lv[i];',
+      '          if (!Array.isArray(c) || seenLv.has(c)) continue;',
+      '          seenLv.add(c);',
+      '          if (looksLView(c)) queue.push(c);',
+      '          else for (var j = 0; j < c.length; j++) {',
+      '            var x = c[j];',
+      '            if (looksLView(x) && !seenLv.has(x)) { seenLv.add(x); queue.push(x); }',
+      '          }',
+      '        }',
+      '      }',
+      '    }',
+      '    function scanDom() {',
+      '      try {',
+      '        var roots = [document];',
+      '        var seenRoots = new Set(roots);',
+      '        for (var ri = 0; ri < roots.length && ri < 20; ri++) {',
+      '          var root = roots[ri];',
+      '          var els = [];',
+      "          try { els = root.querySelectorAll('*'); } catch (e) {}",
+      '          var n = 0;',
+      '          for (var i = 0; i < els.length && n < 8000; i++) {',
+      '            n++;',
+      '            var el = els[i];',
+      '            try { if (el.shadowRoot && !seenRoots.has(el.shadowRoot)) { seenRoots.add(el.shadowRoot); roots.push(el.shadowRoot); } } catch (e) {}',
+      '            try {',
+      "              var ctx = el.__ngContext__;",
+      '              if (Array.isArray(ctx)) {',
+      '                for (var j = 0; j < ctx.length; j++) if (looksLView(ctx[j])) collectComps(ctx[j]);',
+      '              }',
+      '            } catch (e) {}',
+      '          }',
+      '        }',
+      '      } catch (e) {}',
+      '    }',
+      '    function scanNg() {',
+      '      try {',
+      '        var ng = W.ng;',
+      "        if (!ng || typeof ng.getComponent !== 'function') return;",
+      "        var sels = ['app-root', 'canvas', 'pony-box', '.pony-box'];",
+      '        for (var s = 0; s < sels.length; s++) {',
+      '          var els = [];',
+      '          try { els = document.querySelectorAll(sels[s]); } catch (e) {}',
+      '          for (var i = 0; i < els.length && i < 50; i++) {',
+      '            try { var c = ng.getComponent(els[i]); if (c) addSeed(c); } catch (e) {}',
+      '          }',
+      '        }',
+      '      } catch (e) {}',
+      '    }',
+      '    function scanTestabilities() {',
+      '      try {',
+      '        var fn = W.getAllAngularTestabilities;',
+      "        if (typeof fn !== 'function') return;",
+      '        var tests = fn() || [];',
+      '        for (var i = 0; i < tests.length; i++) {',
+      '          var injector = tests[i] && tests[i]._destroyRef;',
+      '          for (var hop = 0; injector && hop < 10; hop++) {',
+      '            var records = null;',
+      '            try { records = injector.records; } catch (e) {}',
+      "            if (records && typeof records.values === 'function') {",
+      '              try {',
+      '                var it = records.values();',
+      '                var step = it.next();',
+      '                while (!step.done) {',
+      '                  var row = step.value;',
+      "                  try { if (row && row.value && typeof row.value === 'object') addSeed(row.value); } catch (e) {}",
+      '                  step = it.next();',
+      '                }',
+      '              } catch (e) {}',
+      '            }',
+      '            try { injector = injector.parent; } catch (e) { break; }',
+      '          }',
+      '        }',
+      '      } catch (e) {}',
+      '    }',
+      '    var tries = 0;',
+      '    var iv = setInterval(function () {',
+      '      tries++;',
+      '      scanDom();',
+      '      scanNg();',
+      '      scanTestabilities();',
+      '      if (seeds.length >= 200 || tries > 160) clearInterval(iv);',
+      '    }, 250);',
+      '    W.__hiraexportStopPoller = function () { try { clearInterval(iv); } catch (e) {} };',
+      '  } catch (e) {}',
+      '})();'
+    ].join('\n');
+    const PAGE_INJECT_CODE = PAGE_PROBE_CODE + '\n' + PAGE_POLLER_CODE;
+
     function pageProviderMaps() {
       try {
         const s = pageWin().__hiraexportProviderMaps;
@@ -194,6 +314,25 @@
       const s = pageProviderMaps();
       if (!s) return -1;
       try { return s.size; } catch { return -1; }
+    }
+    function pageSeedsList() {
+      try {
+        const s = pageWin().__hiraexportSeeds;
+        if (!s || typeof s.length !== 'number') return [];
+        const out = [];
+        const n = Math.min(s.length, 2000);
+        for (let i = 0; i < n; i++) {
+          const v = s[i];
+          if (v && typeof v === 'object') out.push(v);
+        }
+        return out;
+      } catch { return []; }
+    }
+    function pageSeedCount() {
+      try {
+        const s = pageWin().__hiraexportSeeds;
+        return s && typeof s.length === 'number' ? s.length : -1;
+      } catch { return -1; }
     }
     function allProviderMaps() {
       const out = [];
@@ -214,7 +353,7 @@
       let done = false;
       try {
         if (typeof GM_addElement === 'function') {
-          const el = GM_addElement('script', { textContent: PAGE_PROBE_CODE });
+          const el = GM_addElement('script', { textContent: PAGE_INJECT_CODE });
           try { el?.remove?.(); } catch { /* ignore */ }
           done = true;
         }
@@ -224,7 +363,7 @@
           const host = document.head || document.documentElement;
           if (host) {
             const el = document.createElement('script');
-            el.textContent = PAGE_PROBE_CODE;
+            el.textContent = PAGE_INJECT_CODE;
             host.appendChild(el);
             try { el.remove(); } catch { /* ignore */ }
             done = true;
@@ -232,7 +371,7 @@
         } catch { done = false; }
       }
       if (!done) {
-        try { pageWin().eval?.(PAGE_PROBE_CODE); } catch { /* ignore */ }
+        try { pageWin().eval?.(PAGE_INJECT_CODE); } catch { /* ignore */ }
       }
     }
     function releasePageProbe() {
@@ -1080,24 +1219,32 @@
   let lastInjectorCount = 0;
   let closureCacheAt = 0;
   let closureCache = [];
-  function recordsMapOf(v) {
+  function asRecordList(val) {
+    if (isMapLike(val)) {
+      try {
+        const first = val.values().next().value;
+        if (first && typeof first === 'object' && 'factory' in first && 'value' in first) return [...val.values()];
+      } catch { return null; }
+      return null;
+    }
+    if (Array.isArray(val) && val.length > 0 && val.length <= 10000) {
+      const first = val[0];
+      if (first && typeof first === 'object' && 'factory' in first && 'value' in first) return val;
+    }
+    return null;
+  }
+  function recordsOf(v) {
     if (!isObject(v) || Array.isArray(v)) return null;
     try {
       const cachedKey = injectorRecordsKey.get(v);
       if (cachedKey) {
-        const m = Object.getOwnPropertyDescriptor(v, cachedKey)?.value;
-        if (isMapLike(m)) return m;
+        const recs = asRecordList(Object.getOwnPropertyDescriptor(v, cachedKey)?.value);
+        if (recs) return recs;
       }
       const descriptors = Object.getOwnPropertyDescriptors(v);
       for (const [k, d] of Object.entries(descriptors)) {
-        const m = d?.value;
-        if (!isMapLike(m)) continue;
-        let ok = false;
-        try {
-          const first = m.values().next().value;
-          ok = Boolean(first && typeof first === 'object' && 'factory' in first && 'value' in first);
-        } catch { ok = false; }
-        if (ok) { injectorRecordsKey.set(v, k); return m; }
+        const recs = asRecordList(d?.value);
+        if (recs) { injectorRecordsKey.set(v, k); return recs; }
       }
     } catch { /* ignore */ }
     return null;
@@ -1112,7 +1259,7 @@
     const seen = new Set();
     const queue = [];
     const pushInj = (v) => {
-      if (v && typeof v === 'object' && !seen.has(v) && recordsMapOf(v)) {
+      if (v && typeof v === 'object' && !seen.has(v) && recordsOf(v)) {
         seen.add(v);
         queue.push(v);
         injectors.push(v);
@@ -1145,14 +1292,12 @@
   function servicesFromInjectors(injectors) {
     const out = new Set();
     for (const inj of injectors) {
-      const m = recordsMapOf(inj);
-      if (!m) continue;
-      try {
-        for (const row of m.values()) {
-          const v = row?.value;
-          if (v && typeof v === 'object' && !Array.isArray(v)) out.add(v);
-        }
-      } catch { /* ignore */ }
+      const recs = recordsOf(inj);
+      if (!recs) continue;
+      for (const row of recs) {
+        const v = row?.value;
+        if (v && typeof v === 'object' && !Array.isArray(v)) out.add(v);
+      }
     }
     return [...out];
   }
@@ -1164,11 +1309,12 @@
       if (isTraversable(v) && !seen.has(v)) { seen.add(v); seeds.push(v); }
     };
     for (const root of readRoots()) push(root);
+    for (const s of pageSeedsList()) push(s);
     try {
       for (const inj of injectorClosure()) {
         push(inj);
-        const m = recordsMapOf(inj);
-        if (m) { try { for (const row of m.values()) push(row?.value); } catch { /* ignore */ } }
+        const recs = recordsOf(inj);
+        if (recs) { for (const row of recs) push(row?.value); }
       }
     } catch { /* ignore */ }
     for (const root of providerRoots()) push(root);
@@ -1296,7 +1442,7 @@
     const gameOk = Boolean(game && looksLikeGame(game));
     if (!current && !gameOk && Date.now() >= nextFullSearch) {
       nextFullSearch = Date.now() + 1500;
-      current = findGameFrom(providerRoots()) || findGameFrom(ngContextObjects()) || (seeds.length ? findGameFrom(seeds) : null);
+      current = findGameFrom(providerRoots()) || findGameFrom(pageSeedsList().slice(0, 300)) || findGameFrom(ngContextObjects()) || (seeds.length ? findGameFrom(seeds) : null);
       if (!current) {
         // Injector closure: follow injector->parent links (any field
         // names) from captured provider maps and test every reachable
@@ -1424,7 +1570,8 @@
       disc: discoveredEntities.size,
       inj: lastInjectorCount,
       ek: entityKeys,
-      pp: pageProbeCount()
+      pp: pageProbeCount(),
+      ps: pageSeedCount()
     };
   }
 
@@ -1440,7 +1587,7 @@
     if (!regions && directRegions.length && regionScore(directRegions) > 0) regions = directRegions.length;
     let ponyBoxes = 0;
     try { ponyBoxes = countPonyBoxes(pageWin().document || document); } catch { ponyBoxes = 0; }
-    return { players: list, selfId: ownId, debug: { gameFound: Boolean(game), regions, knownCaptured: knownPonies.size, ponyBoxes, providers: allProviderMaps().length, tests: lastTestabilityCount, domCtx: lastDomContextCount, roots: lastRootsCount, deep: lastDeepVisited, disc: discoveredEntities.size, inj: lastInjectorCount, ek: entityKeys, pp: pageProbeCount() } };
+    return { players: list, selfId: ownId, debug: { gameFound: Boolean(game), regions, knownCaptured: knownPonies.size, ponyBoxes, providers: allProviderMaps().length, tests: lastTestabilityCount, domCtx: lastDomContextCount, roots: lastRootsCount, deep: lastDeepVisited, disc: discoveredEntities.size, inj: lastInjectorCount, ek: entityKeys, pp: pageProbeCount(), ps: pageSeedCount() } };
   }
 
   function actionPosition(id) {
@@ -1749,6 +1896,7 @@
       releaseGameEvents();
       releaseMapProbe();
       releasePageProbe();
+      try { pageWin().__hiraexportStopPoller?.(); } catch { /* ignore */ }
       rootLView = null;
       directRegions = [];
       deepState = null;
