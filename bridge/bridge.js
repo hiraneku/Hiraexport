@@ -151,6 +151,99 @@
         }
       } catch { /* ignore */ }
     }
+
+    // ---------- page-realm probe (userscript sandbox fix) ----------
+    // In the userscript edition this bridge runs in the manager's
+    // sandbox realm, so patching Map.prototype here would hook the
+    // WRONG realm's Map and never see Angular's injector maps (the
+    // MV3 edition runs in the MAIN world and is unaffected). Inject a
+    // tiny classic script into the page instead so the probe hooks the
+    // page realm's own Map and publishes captured maps on
+    // window.__hiraexportProviderMaps for the bridge to read.
+    const PAGE_PROBE_CODE = [
+      '(function () {',
+      '  try {',
+      '    var W = window;',
+      '    if (W.__hiraexportProbeInstalled) return;',
+      '    W.__hiraexportProbeInstalled = true;',
+      '    var maps = new Set();',
+      '    W.__hiraexportProviderMaps = maps;',
+      '    var orig = Map.prototype.set;',
+      '    var probe = function (k, v) {',
+      '      try {',
+      "        if (v && typeof v === 'object' && Object.hasOwn(v, 'factory') && Object.hasOwn(v, 'value') &&",
+      "            (Object.hasOwn(v, 'multi') || typeof k !== 'object' || (k && k.ngMetadataName === 'InjectionToken'))) {",
+      '          maps.add(this);',
+      '        }',
+      '      } catch (e) {}',
+      '      return orig.apply(this, arguments);',
+      '    };',
+      '    probe.__hiraexportProbe = true;',
+      '    Map.prototype.set = probe;',
+      '    W.__hiraexportProbeOrigSet = orig;',
+      '  } catch (e) {}',
+      '})();'
+    ].join('\n');
+    function pageProviderMaps() {
+      try {
+        const s = pageWin().__hiraexportProviderMaps;
+        return s && typeof s.forEach === 'function' && typeof s.add === 'function' ? s : null;
+      } catch { return null; }
+    }
+    function pageProbeCount() {
+      const s = pageProviderMaps();
+      if (!s) return -1;
+      try { return s.size; } catch { return -1; }
+    }
+    function allProviderMaps() {
+      const out = [];
+      const seen = new Set();
+      const page = pageProviderMaps();
+      if (page) {
+        try { page.forEach((m) => { if (!seen.has(m)) { seen.add(m); out.push(m); } }); } catch { /* ignore */ }
+      }
+      for (const m of providerMaps) {
+        if (!seen.has(m)) { seen.add(m); out.push(m); }
+      }
+      return out;
+    }
+    function installPageProbe() {
+      // MV3 MAIN world: the direct patch is already in the page realm.
+      if (typeof unsafeWindow === 'undefined') return;
+      try { if (pageWin().__hiraexportProbeInstalled) return; } catch { /* ignore */ }
+      let done = false;
+      try {
+        if (typeof GM_addElement === 'function') {
+          const el = GM_addElement('script', { textContent: PAGE_PROBE_CODE });
+          try { el?.remove?.(); } catch { /* ignore */ }
+          done = true;
+        }
+      } catch { done = false; }
+      if (!done) {
+        try {
+          const host = document.head || document.documentElement;
+          if (host) {
+            const el = document.createElement('script');
+            el.textContent = PAGE_PROBE_CODE;
+            host.appendChild(el);
+            try { el.remove(); } catch { /* ignore */ }
+            done = true;
+          }
+        } catch { done = false; }
+      }
+      if (!done) {
+        try { pageWin().eval?.(PAGE_PROBE_CODE); } catch { /* ignore */ }
+      }
+    }
+    function releasePageProbe() {
+      try {
+        const W = pageWin();
+        if (W?.__hiraexportProbeInstalled && W.Map?.prototype?.set?.__hiraexportProbe && W.__hiraexportProbeOrigSet) {
+          W.Map.prototype.set = W.__hiraexportProbeOrigSet;
+        }
+      } catch { /* ignore */ }
+    }
+
     function providerRoots() {
       const out = new Set();
       const injectors = [];
@@ -160,7 +253,7 @@
       };
       const add = (v) => { if (v && typeof v === 'object' && !Array.isArray(v)) out.add(v); };
       const isMap = (v) => Object.prototype.toString.call(v) === '[object Map]';
-      for (const records of providerMaps) {
+      for (const records of allProviderMaps()) {
         let rows = [];
         try { rows = [...records.values()]; } catch { continue; }
         for (const row of rows) {
@@ -1025,7 +1118,7 @@
         injectors.push(v);
       }
     };
-    for (const records of providerMaps) {
+    for (const records of allProviderMaps()) {
       try {
         for (const row of records.values()) {
           let v;
@@ -1079,7 +1172,7 @@
       }
     } catch { /* ignore */ }
     for (const root of providerRoots()) push(root);
-    for (const records of providerMaps) {
+    for (const records of allProviderMaps()) {
       try {
         for (const row of records.values()) {
           let v;
@@ -1323,14 +1416,15 @@
       regions,
       knownCaptured: knownPonies.size,
       ponyBoxes,
-      providers: providerMaps.size,
+      providers: allProviderMaps().length,
       tests: lastTestabilityCount,
       domCtx: lastDomContextCount,
       roots: lastRootsCount,
       deep: lastDeepVisited,
       disc: discoveredEntities.size,
       inj: lastInjectorCount,
-      ek: entityKeys
+      ek: entityKeys,
+      pp: pageProbeCount()
     };
   }
 
@@ -1346,7 +1440,7 @@
     if (!regions && directRegions.length && regionScore(directRegions) > 0) regions = directRegions.length;
     let ponyBoxes = 0;
     try { ponyBoxes = countPonyBoxes(pageWin().document || document); } catch { ponyBoxes = 0; }
-    return { players: list, selfId: ownId, debug: { gameFound: Boolean(game), regions, knownCaptured: knownPonies.size, ponyBoxes, providers: providerMaps.size, tests: lastTestabilityCount, domCtx: lastDomContextCount, roots: lastRootsCount, deep: lastDeepVisited, disc: discoveredEntities.size, inj: lastInjectorCount, ek: entityKeys } };
+    return { players: list, selfId: ownId, debug: { gameFound: Boolean(game), regions, knownCaptured: knownPonies.size, ponyBoxes, providers: allProviderMaps().length, tests: lastTestabilityCount, domCtx: lastDomContextCount, roots: lastRootsCount, deep: lastDeepVisited, disc: discoveredEntities.size, inj: lastInjectorCount, ek: entityKeys, pp: pageProbeCount() } };
   }
 
   function actionPosition(id) {
@@ -1654,6 +1748,7 @@
       removeEventListener(REQUEST_EVENT, receiveCustom);
       releaseGameEvents();
       releaseMapProbe();
+      releasePageProbe();
       rootLView = null;
       directRegions = [];
       deepState = null;
@@ -1667,6 +1762,7 @@
       delete globalThis.__hiraexportBridge;
     }
   };
+  installPageProbe();
   installMapProbe();
   tick();
 })();

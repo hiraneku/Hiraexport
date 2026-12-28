@@ -77,9 +77,9 @@ test('bridge loads, answers status/list, rejects forged messages, stages apply',
     const status = await call('status', {});
     assert.equal(
       JSON.stringify(status),
-      JSON.stringify({ ready: false, specLoaded: false, capturing: false, players: 0, gameFound: false, regions: 0, knownCaptured: 0, ponyBoxes: 0, providers: 0, tests: 0, domCtx: 0, roots: 0, deep: 0, disc: 0, inj: 0, ek: '' })
+      JSON.stringify({ ready: false, specLoaded: false, capturing: false, players: 0, gameFound: false, regions: 0, knownCaptured: 0, ponyBoxes: 0, providers: 0, tests: 0, domCtx: 0, roots: 0, deep: 0, disc: 0, inj: 0, ek: '', pp: -1 })
     );
-    assert.equal(JSON.stringify(await call('listPlayers', {})), JSON.stringify({ players: [], selfId: null, debug: { gameFound: false, regions: 0, knownCaptured: 0, ponyBoxes: 0, providers: 0, tests: 0, domCtx: 0, roots: 0, deep: 0, disc: 0, inj: 0, ek: '' } }));
+    assert.equal(JSON.stringify(await call('listPlayers', {})), JSON.stringify({ players: [], selfId: null, debug: { gameFound: false, regions: 0, knownCaptured: 0, ponyBoxes: 0, providers: 0, tests: 0, domCtx: 0, roots: 0, deep: 0, disc: 0, inj: 0, ek: '', pp: -1 } }));
     assert.equal((await call('position', { id: '123' })).found, false);
     assert.equal((await call('snapshot', { id: '123' })).ready, false);
     assert.equal((await call('snapshot', { id: 5 })).reason, 'bad-id');

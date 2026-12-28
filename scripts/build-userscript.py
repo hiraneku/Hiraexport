@@ -39,6 +39,7 @@ HEADER = """// ==UserScript==
 // @author       Hiraexport contributors
 // @match        https://pony.town/*
 // @grant        unsafeWindow
+// @grant        GM_addElement
 // @run-at       document-start
 // @noframes
 // ==/UserScript==
